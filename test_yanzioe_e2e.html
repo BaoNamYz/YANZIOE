@@ -1375,8 +1375,225 @@
                 log('48. Tier 0 word-bag solves reorder in 0ms & DienTu fills unlimited inputTxt (maxInput=0)',
                     t0Reo48 === 'She plays football every Sunday.' && ok48 === true && unlimitedSubmitted48 === 'cold');
 
+                // Test 49: Live hanh-tinh-tim DienDoanVan (NOT misclassified as Cloze!) + 1-shot AI length self-correction + "last|talked" submit
+                window.IOE.state.correctAnswers.clear();
+                window.IOE.state.lastAnsweredQuestKey = '';
+                window.IOE.state.lastAnsweredAt = 0;
+                function Eb49(maxLen) { this.string = ''; this.maxLength = maxLen; this.textChanged = []; this.editingDidEnded = []; }
+                function Btn49(evs) { this.interactable = true; this.clickEvents = evs || []; }
+                const eb49_0 = new Eb49(4), eb49_1 = new Eb49(6);
+                const ebNode49_0 = { name: '0', active: true, activeInHierarchy: true, _components: [eb49_0], getComponent: (t) => (t === Eb49 || t === 'cc.EditBox') ? eb49_0 : null, children: [] };
+                const ebNode49_1 = { name: '1', active: true, activeInHierarchy: true, _components: [eb49_1], getComponent: (t) => (t === Eb49 || t === 'cc.EditBox') ? eb49_1 : null, children: [] };
+                const ddvComp49 = {
+                    __classname__: 'DienDoanVan',
+                    txtQuestion: { string: "It's 5 years since I ____ ______ to him." },
+                    questData: "It's 5 years since I ____ ______ to him.",
+                    contentAnswer: { children: [] },
+                    results: [ebNode49_0, ebNode49_1],
+                    getFirstEditBox() { return eb49_0; },
+                    getSubmit() { return this.results.map(r => r.getComponent(Eb49).string); },
+                    isAnswerAll() { return this.results.every(r => r.getComponent(Eb49).string.length === r.getComponent(Eb49).maxLength); },
+                    splitData() { return []; }
+                };
+                let httSubmitted49 = '';
+                const ansBtnNode49 = { name: 'btnAnswer', active: true, activeInHierarchy: true, visible: true, opacity: 255, children: [], convertToWorldSpaceAR: () => ({ x: 500, y: 120 }) };
+                const ansBtnComp49 = new Btn49([{
+                    emit() {
+                        if (ddvComp49.isAnswerAll()) httSubmitted49 = ddvComp49.getSubmit().join('|');
+                    }
+                }]);
+                ansBtnComp49.btnIdx = 6;
+                ansBtnComp49.node = ansBtnNode49;
+                ansBtnNode49._components = [ansBtnComp49];
+                ansBtnNode49.getComponent = (t) => (t === Btn49 || t === 'cc.Button') ? ansBtnComp49 : null;
+                const textComp49 = {
+                    canClick: true, inputTxt: '', dienDoanVan: ddvComp49,
+                    buttons: [ansBtnComp49],
+                    updateQuestContent() { eb49_0.string = ''; eb49_1.string = ''; },
+                    questionModel: {
+                        questionId: 'htt_q49', questionType: 5,
+                        questionContent: { content: 'The last time I talked to him was 5 years ago.', maxInput: 0 },
+                        questionDescription: { content: "It's 5 years since I ____ ______ to him." }
+                    }
+                };
+                window.cc = {
+                    winSize: { width: 1015, height: 955 }, EditBox: Eb49, Button: Btn49,
+                    Component: { EventHandler: { emitEvents(evs, ...args) { for (const ev of evs) ev.emit(args); } } },
+                    director: { getRunningScene: () => ({ active: true, activeInHierarchy: true, _components: [textComp49, ddvComp49], children: [ansBtnNode49] }) }
+                };
+                const diag49 = window.IOE.canvas.getSceneDiagnostics();
+                const prevKey49 = window.IOE.featureConfigs.apiKey;
+                const prevFetch49 = window.fetch;
+                let aiCalls49 = 0;
+                window.IOE.featureConfigs.apiKey = 'AIzaSyTestHtt49';
+                window.fetch = async () => {
+                    aiCalls49++;
+                    const payload = aiCalls49 === 1
+                        ? { reason: '1st try wrong length on blank 2', blanks: ['last', 'spoke'], answer: 'last|spoke' }
+                        : { reason: 'fixed exact 4 & 6 chars', blanks: ['last', 'talked'], answer: 'last|talked' };
+                    return { ok: true, status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(payload) }] } }] }) };
+                };
+                const ok49 = await window.IOE.canvas.solveCanvasGame(true);
+                window.fetch = prevFetch49;
+                window.IOE.featureConfigs.apiKey = prevKey49;
+                delete window.cc;
+                log('49. Live hanh-tinh-tim DienDoanVan separates from Cloze, retries wrong blank length & submits "last|talked"',
+                    diag49.detectedComps.dienDoanVan === true && diag49.detectedComps.cloze === false &&
+                    aiCalls49 === 2 && ok49 === true && httSubmitted49 === 'last|talked');
+
+                // Test 50: Live lam-bai/thi-thu Scene (nABCD + nFill multi-EditBox + nSort word sorting)
+                window.IOE.state.correctAnswers.clear();
+                window.IOE.state.lastAnsweredQuestKey = '';
+                window.IOE.state.lastAnsweredAt = 0;
+                const ttSubmissions50 = [];
+                const ttBtnNodes50 = ['is', 'are'].map(v => ({ name: 'btn_' + v, value: v, active: true, activeInHierarchy: true }));
+                const ttEbs50 = [
+                    { index: 0, string: '', maxLength: 2, node: { x: 100, y: 100, active: true } },
+                    { index: 1, string: '', maxLength: 4, node: { x: 220, y: 100, active: true } }
+                ];
+                const ttTarget50 = { children: [{ position: { x: 10, y: 300 }, x: 10, y: 300 }, { position: { x: 90, y: 300 }, x: 90, y: 300 }, { position: { x: 170, y: 300 }, x: 170, y: 300 }] };
+                const ttSortTiles50 = ['cats', 'I', 'like'].map((w, i) => ({
+                    active: true, value: w, pos: -1, x: 50 + i * 80, y: 100,
+                    position: { x: 50 + i * 80, y: 100 }, oldPos: { x: 50 + i * 80, y: 100 }, children: []
+                }));
+                const ttScene50 = {
+                    t: 0, wait: false, end: false, arrDone: [], myAns: [],
+                    nQA: { active: true }, nABCD: { active: true }, nFill: { active: false }, nSort: { active: false }, nYESNO: { active: false },
+                    arrBtnABCD: ttBtnNodes50, arrTxtABCD: [{ string: 'is' }, { string: 'are' }],
+                    txtQ: { string: 'They __ happy.' }, txtQDV: { string: '' },
+                    arrEB: ttEbs50, dataFill: [{ index: 0, length: 2 }, { index: 3, length: 4 }],
+                    nObject: { children: ttSortTiles50 }, nTarget: ttTarget50,
+                    gameData: {
+                        question: [
+                            { id: 'tt_1', type: 10, content: { content: 'They __ happy.' }, ans: [{ content: 'is' }, { content: 'are' }] },
+                            { id: 'tt_2', type: 2, content: { content: 'I __ ____ football.' }, ans: [] },
+                            { id: 'tt_3', type: 5, content: { content: '' }, ans: [{ content: 'I' }, { content: 'like' }, { content: 'cats' }] }
+                        ]
+                    },
+                    initQuestion(idx) { this.t = idx; },
+                    onClickABCD(ev) { ttSubmissions50.push('MC:' + ev.currentTarget.value); this.arrDone.push(0); this.t = 1; this.nABCD.active = false; this.nFill.active = true; this.txtQ.string = 'I __ ____ football.'; this.myAns = ['', '']; },
+                    onEbChange(val, eb) { this.myAns[eb.index] = val; },
+                    onClickAnswerFill() { ttSubmissions50.push('FILL:' + this.myAns.join('|')); this.arrDone.push(1); this.t = 2; this.nFill.active = false; this.nSort.active = true; },
+                    onClickSort(ev) {
+                        const tile = ev.currentTarget;
+                        const nextPos = ttSortTiles50.filter(x => x.pos !== -1).length;
+                        tile.pos = nextPos;
+                        tile.position = ttTarget50.children[nextPos].position;
+                        tile.x = tile.position.x; tile.y = tile.position.y;
+                    },
+                    onClickAnswerSort() {
+                        const ordered = ttSortTiles50.slice().sort((a, b) => a.pos - b.pos).map(x => x.value).join(' ');
+                        ttSubmissions50.push('SORT:' + ordered);
+                        this.arrDone.push(2); this.end = true;
+                    }
+                };
+                window.IOE.state.correctAnswers.set('tt_1', 'are');
+                window.IOE.state.correctAnswers.set('tt_2', 'do|play');
+                window.IOE.state.correctAnswers.set('tt_3', 'I like cats');
+                window.cc = {
+                    winSize: { width: 1015, height: 955 },
+                    director: { getRunningScene: () => ({ active: true, activeInHierarchy: true, _components: [ttScene50], children: [] }) }
+                };
+                const ok50a = await window.IOE.canvas.solveCanvasGame(true);
+                const ok50b = await window.IOE.canvas.solveCanvasGame(true);
+                const ok50c = await window.IOE.canvas.solveCanvasGame(true);
+                delete window.cc;
+                log('50. Live lam-bai/thi-thu Scene solves MC (nABCD), multi-EditBox Fill (nFill) & Word Sort (nSort)',
+                    ok50a && ok50b && ok50c && ttSubmissions50.join(' ; ') === 'MC:are ; FILL:do|play ; SORT:I like cats');
+
+                // Test 51: Live lam-bai/tau-vu-tru Cocos Creator 3.x UIQuestionComponent (audio + image options)
+                window.IOE.state.correctAnswers.clear();
+                window.IOE.state.lastAnsweredQuestKey = '';
+                window.IOE.state.lastAnsweredAt = 0;
+                let coc3Selected51 = null;
+                const coc3Comp51 = {
+                    isQuesAudio: true,
+                    hasNextQuestion: true,
+                    nodeContainerQuestion: { active: true },
+                    rtQuestion: { string: 'Listen and choose the correct picture.' },
+                    answersContainer: { children: [{}, {}] },
+                    currentQuestion: {
+                        id: 'tvt_51',
+                        content: { content: 'Listen and choose the correct picture.' },
+                        Description: { type: 2, content: 'https://cdn.ioe.vn/audio/q51.mp3' },
+                        ans: [
+                            { type: 1, content: 'https://cdn.ioe.vn/img/cat.png' },
+                            { type: 1, content: 'https://cdn.ioe.vn/img/dog.png' }
+                        ]
+                    },
+                    onSelectAnswer(val, idx) { coc3Selected51 = { val, idx }; }
+                };
+                window.cc = {
+                    director: { getScene: () => ({ active: true, activeInHierarchy: true, _components: [coc3Comp51], children: [] }) }
+                };
+                const prevKey51 = window.IOE.featureConfigs.apiKey;
+                const prevFetch51 = window.fetch;
+                window.IOE.featureConfigs.apiKey = 'AIzaSyTestTvt51';
+                window.fetch = async (url) => {
+                    const u = String(url);
+                    if (u.includes('cdn.ioe.vn/')) {
+                        return { ok: true, status: 200, headers: { get: () => u.endsWith('.mp3') ? 'audio/mpeg' : 'image/png' }, arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer };
+                    }
+                    return { ok: true, status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ reason: 'Audio says dog', index: 1, answer: '[Image: dog.png]' }) }] } }] }) };
+                };
+                const ok51 = await window.IOE.canvas.solveCanvasGame(true);
+                window.fetch = prevFetch51;
+                window.IOE.featureConfigs.apiKey = prevKey51;
+                delete window.cc;
+                log('51. Live lam-bai/tau-vu-tru Cocos 3.x UIQuestionComponent solves audio+image options & calls onSelectAnswer',
+                    ok51 === true && coc3Selected51?.idx === 1 && coc3Selected51?.val === 'https://cdn.ioe.vn/img/dog.png');
+
+                // Test 52: lau-dai-tren-may confirmSubmit + nameSubmit popup & sprite-only StarGameButton intro start
+                window.IOE.state.correctAnswers.clear();
+                window.IOE.state._lastSubmittedCloze = '';
+                let ldtmSubmitted52 = false;
+                let ldtmPopupShown52 = false;
+                function Btn52(evs) { this.interactable = true; this.clickEvents = evs || []; }
+                const confirmSubNode52 = { name: 'nameSubmit', active: false, activeInHierarchy: false, visible: true, opacity: 255, children: [], convertToWorldSpaceAR: () => ({ x: 520, y: 300 }) };
+                const confirmSubBtn52 = new Btn52([{ emit() { ldtmSubmitted52 = true; } }]);
+                confirmSubNode52._components = [confirmSubBtn52];
+                confirmSubNode52.getComponent = (t) => (t === Btn52 || t === 'cc.Button') ? confirmSubBtn52 : null;
+                const mkClozeOpt52 = (qIdx, ans) => {
+                    const n = { name: `o_${qIdx}_${ans}`, active: true, activeInHierarchy: true, dataAnswer: { questIdx: qIdx, answer: ans }, children: [], _components: [] };
+                    const t = { interactable: true, isChecked: false, checkEvents: [], _updateCheckMark() {} };
+                    n._components.push(t);
+                    n.getComponent = (k) => (k === 'cc.Toggle') ? t : null;
+                    return n;
+                };
+                const r1_52 = { active: true, activeInHierarchy: true, children: [{ name: 'container', active: true, activeInHierarchy: true, children: [mkClozeOpt52(1, 'on'), mkClozeOpt52(1, 'in')] }] };
+                const r2_52 = { active: true, activeInHierarchy: true, children: [{ name: 'container', active: true, activeInHierarchy: true, children: [mkClozeOpt52(2, 'at'), mkClozeOpt52(2, 'of')] }] };
+                const clozeComp52 = {
+                    __classname__: 'QuestDoanVanDienTu',
+                    txtQuestion: { string: 'He depends (1) ___ me and is good (2) ___ math.' },
+                    questData: 'He depends (1) ___ me and is good (2) ___ math.',
+                    contentAnswer: { children: [r1_52, r2_52] },
+                    listViewQuestion: {},
+                    results: [],
+                    onHandlerChooseAnswerCross(ev) { this.results[ev.target.dataAnswer.questIdx] = ev.target; }
+                };
+                const gpComp52 = {
+                    quest: clozeComp52, isEndGame: false, isAnswerAllQuest: true,
+                    confirmSubmit() { ldtmPopupShown52 = true; confirmSubNode52.active = true; confirmSubNode52.activeInHierarchy = true; }
+                };
+                window.cc = {
+                    winSize: { width: 1015, height: 955 }, Button: Btn52,
+                    Component: { EventHandler: { emitEvents(evs, e) { for (const ev of evs) ev.emit([e]); } } },
+                    director: { getRunningScene: () => ({ active: true, activeInHierarchy: true, _components: [gpComp52, clozeComp52], children: [confirmSubNode52] }) }
+                };
+                const ok52a = await window.IOE.canvas.solveCocosClozePassage(window.cc.director.getRunningScene());
+                let starClicked52 = false;
+                const starNode52 = { name: 'btnStartSprite', active: true, activeInHierarchy: true, visible: true, opacity: 255, children: [], convertToWorldSpaceAR: () => ({ x: 500, y: 200 }) };
+                const starBtn52 = new Btn52([{ emit() { starClicked52 = true; } }]);
+                starNode52._components = [{ __classname__: 'StarGameButton', node: starNode52, enabled: true }, starBtn52];
+                starNode52.getComponent = (t) => (t === Btn52 || t === 'cc.Button') ? starBtn52 : null;
+                window.cc.director.getRunningScene = () => ({ active: true, activeInHierarchy: true, _components: [], children: [starNode52] });
+                const ok52b = await window.IOE.canvas.solveCanvasGame(true);
+                delete window.cc;
+                log('52. lau-dai-tren-may triggers confirmSubmit() + clicks nameSubmit & sprite-only StarGameButton starts game',
+                    ok52a === true && ldtmPopupShown52 === true && ldtmSubmitted52 === true && ok52b === true && starClicked52 === true);
+
                 // Final summary
-                const allPassed = failCount === 0 && passCount >= 50;
+                const allPassed = failCount === 0 && passCount >= 54;
                 document.title = allPassed ? 'YANZIOE_E2E_PASSED' : 'YANZIOE_E2E_FAILED';
                 log(`\n🎉 SUMMARY: ${passCount} PASSED, ${failCount} FAILS. STATUS: ${document.title}`, allPassed);
             } catch (err) {

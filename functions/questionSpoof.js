@@ -81,6 +81,54 @@
         return rawAns.slice(0, maxN);
     }
 
+    function alignMultiBlanks(questionText, rawBlanks, blankLengths, fullWords = []) {
+        const lens = Array.isArray(blankLengths) ? blankLengths.map(n => Number(n || 0)) : [];
+        if (lens.length === 0) return [];
+        const qClean = String(questionText || '').replace(/<[^>]+>/g, ' ');
+        const tokens = [];
+        const tokRx = /[a-zA-Z']*_[a-zA-Z'_]*/g;
+        let tm;
+        while ((tm = tokRx.exec(qClean)) !== null) {
+            const uCount = (tm[0].match(/_/g) || []).length;
+            if (uCount > 0) tokens.push({ token: tm[0], uCount });
+        }
+
+        const out = [];
+        for (let i = 0; i < lens.length; i++) {
+            const need = lens[i];
+            const cand = String(rawBlanks[i] ?? '').trim();
+            const fw = String(fullWords[i] ?? '').trim();
+            let val = cand;
+            if (need > 0) {
+                const localMask = tokens[i]?.uCount === need ? tokens[i].token : '';
+                if (localMask && /[a-zA-Z]/.test(localMask)) {
+                    val = extractMissingLetters(localMask, cand, need, fw);
+                } else if (val.length !== need) {
+                    const lettersOnly = val.replace(/[^a-zA-Z0-9']/g, '');
+                    if (lettersOnly.length === need) val = lettersOnly;
+                    else if (fw && fw.length === need) val = fw;
+                    else if (fw && fw.replace(/[^a-zA-Z0-9']/g, '').length === need) val = fw.replace(/[^a-zA-Z0-9']/g, '');
+                }
+            }
+            out.push(val);
+        }
+        return out;
+    }
+
+    function splitMultiBlankString(str, count) {
+        const s = String(str || '').trim();
+        if (!s) return [];
+        if (s.includes('|')) return s.split('|').map(x => x.trim());
+        if (count === 1) return [s];
+        if (s.includes(',')) {
+            const p = s.split(',').map(x => x.trim()).filter(Boolean);
+            if (p.length === count) return p;
+        }
+        const words = s.split(/\s+/).filter(Boolean);
+        if (words.length === count) return words;
+        return [s];
+    }
+
     /* ================= 1. ADAPTIVE MISTAKE MEMORY ================= */
     const adaptiveMistakes = new Map();
 
@@ -701,7 +749,12 @@
 
         let instruction = '';
         let jsonSpec = '{"reason": "brief 1-line grammar/IPA/context verification", "answer": "..."}';
-        if (taskHint === 'reorder') {
+        const blankLens = Array.isArray(mediaOpts?.blankLengths) ? mediaOpts.blankLengths.map(n => Number(n || 0)) : [];
+        if (taskHint === 'multiblank' && blankLens.length > 0) {
+            const specLines = blankLens.map((n, i) => `- Blank ${i + 1}: EXACTLY ${n} character(s)`).join('\n');
+            instruction = `Task: Fill ALL ${blankLens.length} blank(s) marked by underscores ("_") in this Vietnamese IOE English sentence rewrite / fill-in-the-blank question with 100% accuracy.\nSTRICT EXACT CHARACTER LENGTHS REQUIRED:\n${specLines}\nRules:\n- Count EVERY SINGLE LETTER carefully! Each entry in "blanks" MUST have the EXACT character length specified above.\n- If a blank is inside a partial word (e.g. sc__ol for 2 chars), put the full word in "fullWords" and ONLY the missing letters in "blanks".\n- If a blank is a whole word (e.g. ____ for 4 chars), put that exact 4-letter English word in "blanks".\n- Also provide "answer" as the blanks joined by "|".`;
+            jsonSpec = `{"reason": "short grammar/rewrite check with letter counts", "fullWords": ["word1", "word2"], "blanks": ["w1", "w2"], "answer": "w1|w2"}`;
+        } else if (taskHint === 'reorder') {
             instruction = `Task: Reorder ALL ${cleanOpts.length} numbered word/phrase blocks below into ONE 100% grammatically natural English sentence.\nNumbered blocks:\n${cleanOpts.map((b, i) => `${i}: ${b}`).join('\n')}\nRules:\n- You MUST use EVERY index from 0 to ${cleanOpts.length - 1} EXACTLY ONCE.\n- Do NOT add, drop, split, or paraphrase any word.\n- Verify punctuation (period/question mark at the end) and capitalization (capital letter at start).`;
             jsonSpec = `{"reason": "short grammar check", "order": [0, 1, ...], "answer": "full exact sentence"}`;
         } else if (taskHint === 'pairs') {
@@ -732,6 +785,8 @@
             let aiPairs = null;
             let aiIndex = null;
             let aiFullWord = '';
+            let aiBlanks = null;
+            let aiFullWords = null;
 
             if (parsed) {
                 aiReason = typeof parsed.reason === 'string' ? parsed.reason.trim() : '';
@@ -739,11 +794,41 @@
                 if (typeof parsed.fullWord === 'string') aiFullWord = parsed.fullWord.trim();
                 if (Array.isArray(parsed.order)) aiOrder = parsed.order;
                 if (Array.isArray(parsed.pairs)) aiPairs = parsed.pairs;
+                if (Array.isArray(parsed.blanks)) aiBlanks = parsed.blanks;
+                if (Array.isArray(parsed.fullWords)) aiFullWords = parsed.fullWords;
                 const v = parsed.answer;
                 extracted = Array.isArray(v) ? JSON.stringify(v) : String(v || '').trim();
             }
             if (!extracted) {
                 extracted = stripReasoningTags(raw).replace(/```json|```/gi, '').replace(/^[\s"'{}]+|[\s"'{}]+$/g, '').trim();
+            }
+
+            if (taskHint === 'multiblank' && blankLens.length > 0) {
+                let rawArr = Array.isArray(aiBlanks) && aiBlanks.length === blankLens.length
+                    ? aiBlanks
+                    : splitMultiBlankString(extracted, blankLens.length);
+                let aligned = alignMultiBlanks(qText, rawArr, blankLens, Array.isArray(aiFullWords) ? aiFullWords : []);
+                const badIndices = blankLens.map((len, i) => (len > 0 && String(aligned[i] || '').length !== len) ? i : -1).filter(i => i >= 0);
+
+                // Automatic 1-shot length self-correction retry if any blank has wrong character count
+                if (badIndices.length > 0) {
+                    const feedback = badIndices.map(i => `Blank ${i + 1} MUST be EXACTLY ${blankLens[i]} chars (you gave "${aligned[i] || ''}" which has ${String(aligned[i] || '').length} chars)`).join('; ');
+                    const retryPrompt = `${prompt}\n\nCORRECTION REQUIRED: Your previous blanks ${JSON.stringify(aligned)} had wrong character length(s): ${feedback}.\nThink of the exact English word(s) with the exact required letter count and return corrected raw JSON.`;
+                    const retryRaw = await callAiRaw(retryPrompt, inlineParts, imageDataUrls);
+                    if (retryRaw) {
+                        const rp = extractJsonPayload(retryRaw);
+                        const rArr = Array.isArray(rp?.blanks) && rp.blanks.length === blankLens.length
+                            ? rp.blanks
+                            : splitMultiBlankString(rp?.answer || retryRaw, blankLens.length);
+                        const rAligned = alignMultiBlanks(qText, rArr, blankLens, Array.isArray(rp?.fullWords) ? rp.fullWords : []);
+                        const rBad = blankLens.filter((len, i) => len > 0 && String(rAligned[i] || '').length !== len).length;
+                        if (rBad < badIndices.length) {
+                            aligned = rAligned;
+                            if (rp?.reason) aiReason = rp.reason;
+                        }
+                    }
+                }
+                return { answer: aligned.join('|'), blanks: aligned, reason: aiReason };
             }
 
             if (taskHint === 'reorder') {
@@ -840,8 +925,8 @@
         { pattern: /at the\s+(?:\(\d+\)|_{2,}|\.{3,})\s+of the rival leaders/i, word: 'hands' },
         { pattern: /spirit\s+of\s+global\s+(?:\(\d+\)|_{2,}|\.{3,})/i, word: 'citizenship' },
         { pattern: /global\s+(?:\(\d+\)|_{2,}|\.{3,})/i, word: 'citizenship' },
-        { pattern: /depend\s+(?:\(\d+\)|_{2,}|\.{3,})/i, word: 'on' },
-        { pattern: /rely\s+(?:\(\d+\)|_{2,}|\.{3,})/i, word: 'on' },
+        { pattern: /depend(?:s|ed|ing)?\s+(?:\(\d+\)|_{2,}|\.{3,})/i, word: 'on' },
+        { pattern: /rel(?:y|ies|ied|ying)\s+(?:\(\d+\)|_{2,}|\.{3,})/i, word: 'on' },
         { pattern: /interested\s+(?:\(\d+\)|_{2,}|\.{3,})/i, word: 'in' },
         { pattern: /good\s+(?:\(\d+\)|_{2,}|\.{3,})/i, word: 'at' },
         { pattern: /look forward\s+(?:\(\d+\)|_{2,}|\.{3,})/i, word: 'to' },
@@ -1123,19 +1208,23 @@
         }
 
         if (tier0Ans && !isAnswerWrong(qId, tier0Ans)) {
-            let resolved = taskHint === 'reorder' ? String(tier0Ans).trim() : resolveOptionAnswer(tier0Ans, options);
-            if (taskHint === 'blank' && mediaOpts?.maxInput > 0) {
+            let resolved = (taskHint === 'reorder' || taskHint === 'multiblank') ? String(tier0Ans).trim() : resolveOptionAnswer(tier0Ans, options);
+            let blanks = null;
+            if (taskHint === 'multiblank' && Array.isArray(mediaOpts?.blankLengths) && mediaOpts.blankLengths.length > 0) {
+                blanks = alignMultiBlanks(qText, splitMultiBlankString(resolved, mediaOpts.blankLengths.length), mediaOpts.blankLengths);
+                resolved = blanks.join('|');
+            } else if (taskHint === 'blank' && mediaOpts?.maxInput > 0) {
                 resolved = extractMissingLetters(qText, resolved, mediaOpts.maxInput, resolved);
             }
             const thinking = generate0msThinking(qText, resolved, 'Tier 0 (Key Gốc)');
-            const meta = { qId, qText, answer: resolved, tier: 'Tier 0 (Key Gốc)', thinking };
+            const meta = { qId, qText, answer: resolved, blanks, tier: 'Tier 0 (Key Gốc)', thinking };
             IOE.state.solvedMeta.set(qId || normKey(qText), meta);
             IOE.events.emit('questionSolved', meta);
             return meta;
         }
 
         // Tier 1: Local English CAS
-        if (taskHint !== 'reorder' && taskHint !== 'pairs') {
+        if (taskHint !== 'reorder' && taskHint !== 'pairs' && taskHint !== 'multiblank') {
             const cas = solveLocalEnglish(qText, options, mediaOpts);
             if (cas && !isAnswerWrong(qId, cas.answer)) {
                 const resolved = resolveOptionAnswer(cas.answer, options);
@@ -1165,6 +1254,7 @@
                 qId,
                 qText,
                 answer: aiAns,
+                blanks: aiObj.blanks || null,
                 order: aiObj.order || null,
                 pairs: aiObj.pairs || null,
                 index: typeof aiObj.index === 'number' ? aiObj.index : null,
@@ -1542,6 +1632,8 @@
         generate0msThinking,
         preserveEmphasisText,
         extractMissingLetters,
+        alignMultiBlanks,
+        splitMultiBlankString,
         findTier0ReorderMatch,
         recordAdaptiveMistake,
         isAnswerWrong,

@@ -269,7 +269,7 @@
 
     let _devHarnessLicensed = false;
     const ioeState = {
-        version: '1.3.0',
+        version: '1.3.1',
         events,
         toast,
         delay,
