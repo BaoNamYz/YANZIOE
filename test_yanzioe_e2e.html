@@ -1708,8 +1708,77 @@
                 log('56. Anonymous StarGameButton onStartGame, TextContent.onButtonClick fallback & DOM multi-blank inputs work cleanly',
                     ok56a && anonStart56 && ok56b && directFallbackClick56 === 'ansA' && ok56c && mbVals56 === 'last|talked');
 
+                // Test 57: Option prefix & article "a" accuracy ("a few" vs "few", article "a" at index 1 NOT mapped to Option A!)
+                window.IOE.state.correctAnswers.clear();
+                const prevKey57 = window.IOE.featureConfigs.apiKey;
+                const prevFetch57 = window.fetch;
+                let prompt57 = '';
+                window.IOE.featureConfigs.apiKey = 'AIzaSyTestAcc57';
+                window.fetch = async (url, opts) => {
+                    prompt57 = opts?.body || '';
+                    if (prompt57.includes('university')) {
+                        return { ok: true, status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ reason: 'consonant sound /j/', index: 1, answer: 'a' }) }] } }] }) };
+                    }
+                    return { ok: true, status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ reason: 'positive small quantity', index: 0, answer: 'a few' }) }] } }] }) };
+                };
+                const r57a = await window.IOE.question.solveQuestion('q_57a', 'She studies at ___ university.', ['an', 'a', 'the', 'Ø']);
+                const r57b = await window.IOE.question.solveQuestion('q_57b', 'There are ___ apples left.', ['a few', 'few', 'a little', 'little']);
+                const bMatch57 = window.IOE.canvas.matchCocosButton([{ text: 'few', id: 1 }, { text: 'a few', id: 2 }], 'a few');
+                window.fetch = prevFetch57;
+                window.IOE.featureConfigs.apiKey = prevKey57;
+                log('57. Preserves "a " article options ("a few" != "few") & resolves article "a" at index 1 without mapping to Option A',
+                    r57a?.answer === 'a' && r57b?.answer === 'a few' && prompt57.includes('a few') && bMatch57?.id === 2);
+
+                // Test 58: preserveEmphasisText never false-brackets default <color=#004885>go</color>, keeps <u>ch</u>air & inline highlight
+                const e58a = window.IOE.question.preserveEmphasisText('<color=#004885>go</color>');
+                const e58b = window.IOE.question.preserveEmphasisText('<color=#004885><u>ch</u>emistry</color>');
+                const e58c = window.IOE.question.preserveEmphasisText('w<color=#ff0000>or</color>d');
+                const m58 = window.IOE.canvas.matchCocosButton([{ text: 'chair' }, { text: 'chemistry' }], '[ch]emistry');
+                log('58. preserveEmphasisText avoids bracketing default color wrappers while preserving <u> and inline highlights',
+                    e58a === 'go' && e58b === '[ch]emistry' && e58c === 'w[or]d' && m58?.text === 'chemistry');
+
+                // Test 59: Inline blank length annotations, MIME normalization (octet-stream -> audio/mpeg) & Gemini thinkingBudget=1024 + temp=0
+                const ann59 = window.IOE.question.annotateBlanksWithLengths("It's 5 years since I ____ ______ to him.", [4, 6]);
+                const mime59a = window.IOE.question.inferMimeFromUrl('https://cdn.ioe.vn/a.MP3', 'application/octet-stream');
+                const mime59b = window.IOE.question.inferMimeFromUrl('https://cdn.ioe.vn/p.png', 'binary/octet-stream');
+                const prevKey59 = window.IOE.featureConfigs.apiKey;
+                const prevFetch59 = window.fetch;
+                let genCfg59 = null;
+                window.IOE.featureConfigs.apiKey = 'AIzaSyTestThink59';
+                window.fetch = async (url, opts) => {
+                    genCfg59 = JSON.parse(opts?.body || '{}').generationConfig;
+                    return { ok: true, status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ thought: true, text: 'analyzing stress' }, { text: JSON.stringify({ reason: 'A:1, B:2, C:1, D:1', index: 1, answer: 'police' }) }] } }] }) };
+                };
+                const r59 = await window.IOE.question.solveQuestion('q_59', 'Choose the word with a different stress pattern:', ['table', 'police', 'doctor', 'teacher']);
+                window.fetch = prevFetch59;
+                window.IOE.featureConfigs.apiKey = prevKey59;
+                log('59. Annotates blank char lengths inline, fixes octet-stream MIME & enables Gemini thinkingBudget=1024 + temp=0',
+                    ann59.includes('____(4 chars)') && ann59.includes('______(6 chars)') &&
+                    mime59a === 'audio/mpeg' && mime59b === 'image/png' &&
+                    genCfg59?.temperature === 0 && genCfg59?.thinkingConfig?.thinkingBudget === 1024 && r59?.answer === 'police');
+
+                // Test 60: AI key bypasses blind LETTER_BANK guess ("w_iter" -> "writer", not "waiter") & Cloze "good (2) ___ your health" != "at"
+                window.IOE.state.correctAnswers.clear();
+                window.IOE.state.clozeAnswers = {};
+                const prevKey60 = window.IOE.featureConfigs.apiKey;
+                const prevFetch60 = window.fetch;
+                window.IOE.featureConfigs.apiKey = 'AIzaSyTestCtx60';
+                window.fetch = async (url, opts) => {
+                    const b = opts?.body || '';
+                    if (b.includes('w_(1 char)iter')) {
+                        return { ok: true, status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ reason: 'famous writer -> r', fullWord: 'writer', answer: 'r' }) }] } }] }) };
+                    }
+                    return { ok: true, status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ reason: 'good for your health', answers: { '1': 'for' } }) }] } }] }) };
+                };
+                const r60a = await window.IOE.question.solveQuestion('q_60a', 'He is a famous w_iter.', [], 'blank', { maxInput: 1 });
+                const r60b = await window.IOE.question.solveClozePassage('Vegetables are good (1) ___ your health.', [{ index: 1, options: ['at', 'for', 'in', 'on'] }]);
+                window.fetch = prevFetch60;
+                window.IOE.featureConfigs.apiKey = prevKey60;
+                log('60. Defers partial-word blanks & Cloze prepositions to AI with context ("w_iter"->"r", "good ___ health"->"for")',
+                    r60a?.answer === 'r' && r60b?.['1'] === 'for');
+
                 // Final summary
-                const allPassed = failCount === 0 && passCount >= 58;
+                const allPassed = failCount === 0 && passCount >= 62;
                 document.title = allPassed ? 'YANZIOE_E2E_PASSED' : 'YANZIOE_E2E_FAILED';
                 log(`\n🎉 SUMMARY: ${passCount} PASSED, ${failCount} FAILS. STATUS: ${document.title}`, allPassed);
             } catch (err) {

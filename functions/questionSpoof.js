@@ -12,16 +12,38 @@
 
     function preserveEmphasisText(raw) {
         if (!raw || typeof raw !== 'string') return '';
-        return raw
+        const DEFAULT_WRAPPER_COLORS = /^(#?004885|#?ffffff|#?fff|#?000000|#?000|#?333333|#?333|#?222222|#?111111|white|black)$/i;
+        let out = raw
             .replace(/<u\b[^>]*>([\s\S]*?)<\/u>/gi, '[$1]')
-            .replace(/<span\b[^>]*style=["'][^"']*underline[^"']*["'][^>]*>([\s\S]*?)<\/span>/gi, '[$1]')
-            .replace(/<color=[^>]+>([\s\S]*?)<\/c(?:olor)?>/gi, (m, inner) => {
-                const cleanInner = String(inner || '').trim();
-                return (cleanInner.length >= 1 && cleanInner.length <= 4 && !/\s/.test(cleanInner)) ? `[${cleanInner}]` : cleanInner;
-            })
+            .replace(/<span\b[^>]*style=["'][^"']*underline[^"']*["'][^>]*>([\s\S]*?)<\/span>/gi, '[$1]');
+        // Only bracket inline highlight <color=...> when it marks a short fragment inside a larger word/phrase (never whole-string wrapper color)
+        out = out.replace(/<color=([^>]+)>([\s\S]*?)<\/c(?:olor)?>/gi, (m, col, inner, offset, fullStr) => {
+            const cleanInner = String(inner || '').trim();
+            const colorVal = String(col || '').trim();
+            if (!cleanInner || cleanInner.includes('[') || DEFAULT_WRAPPER_COLORS.test(colorVal)) return cleanInner;
+            const before = fullStr.slice(0, offset).replace(/<[^>]+>/g, '');
+            const after = fullStr.slice(offset + m.length).replace(/<[^>]+>/g, '');
+            const isInlineInsideWord = (/[a-zA-Z]$/.test(before) || /^[a-zA-Z]/.test(after));
+            if (isInlineInsideWord && cleanInner.length >= 1 && cleanInner.length <= 5 && !/\s/.test(cleanInner)) {
+                return `[${cleanInner}]`;
+            }
+            return cleanInner;
+        });
+        return out
             .replace(/<[^>]+>/g, ' ')
             .replace(/\s+/g, ' ')
             .trim();
+    }
+
+    function annotateBlanksWithLengths(qText, blankLengths = []) {
+        const text = String(qText || '');
+        if (!text.includes('_')) return text;
+        let idx = 0;
+        return text.replace(/_+/g, (run) => {
+            const len = (Array.isArray(blankLengths) && blankLengths[idx] > 0) ? Number(blankLengths[idx]) : run.length;
+            idx++;
+            return `${run}(${len} ${len === 1 ? 'char' : 'chars'})`;
+        });
     }
 
     function extractMissingLetters(questionText, answerStr, maxInput = 0, fullWordHint = '') {
@@ -104,9 +126,12 @@
                 if (localMask && /[a-zA-Z]/.test(localMask)) {
                     val = extractMissingLetters(localMask, cand, need, fw);
                 } else if (val.length !== need) {
+                    const keepHyphen = val.replace(/[^a-zA-Z0-9'-]/g, '');
                     const lettersOnly = val.replace(/[^a-zA-Z0-9']/g, '');
-                    if (lettersOnly.length === need) val = lettersOnly;
+                    if (keepHyphen.length === need) val = keepHyphen;
+                    else if (lettersOnly.length === need) val = lettersOnly;
                     else if (fw && fw.length === need) val = fw;
+                    else if (fw && fw.replace(/[^a-zA-Z0-9'-]/g, '').length === need) val = fw.replace(/[^a-zA-Z0-9'-]/g, '');
                     else if (fw && fw.replace(/[^a-zA-Z0-9']/g, '').length === need) val = fw.replace(/[^a-zA-Z0-9']/g, '');
                 }
             }
@@ -163,8 +188,18 @@
         return true;
     }
 
-    function stripOptionPrefix(s) {
-        return String(s || '').replace(/^[A-Da-d][.:)\]\s_-]+/, '').trim();
+    function stripOptionPrefix(s, allowBareA = false) {
+        let out = String(s || '').replace(/^[A-D]\s*[.:)\]]\s*/, '');
+        if (allowBareA) out = out.replace(/^[A-D]\s+/, '');
+        return out.trim();
+    }
+
+    function cleanOptionList(options = []) {
+        if (!Array.isArray(options)) return [];
+        const hasPairedBareLabels = options.length >= 2 &&
+            options.some(o => /^A\s+\S/.test(String(o || '').trim())) &&
+            options.some(o => /^B\s+\S/.test(String(o || '').trim()));
+        return options.map(o => stripOptionPrefix(o, hasPairedBareLabels)).filter(Boolean);
     }
 
     function normalizeKeyStr(s) {
@@ -290,8 +325,8 @@
             if (res !== null) return { answer: String(res), tier: 'Tier 1 (Local CAS 0ms)' };
         }
 
-        // Never blindly guess hidden-letter puzzles when Audio or Image media is present (must defer to multimodal AI)
-        if (mediaOpts?.audioUrl || mediaOpts?.imageUrl) return null;
+        // Never blindly guess hidden-letter puzzles when Audio/Image media OR an AI API key is available (defer to AI with full context)
+        if (mediaOpts?.audioUrl || mediaOpts?.imageUrl || (IOE.featureConfigs?.apiKey || '').trim()) return null;
 
         // 3. Partial hidden-letter puzzle (only if unambiguous single match in LETTER_BANK)
         const spacedMask = /(?:\b[a-zA-Z_](?:\s+[a-zA-Z_]){2,}\b)/.exec(qText);
@@ -415,18 +450,18 @@
         async function tryList(models) {
             let authFatal = false;
             for (const m of models) {
-                let useThinkingZero = /gemini-2\.5|gemini-3/i.test(m);
+                let useThinkingBudget = /gemini-2\.5|gemini-3/i.test(m);
                 let wantJson = expectJson;
                 for (let pass = 0; pass < 2; pass++) {
                     try {
                         const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${encodeURIComponent(apiKey)}`;
-                        const genCfg = { temperature: 0.05, maxOutputTokens: 2048 };
+                        const genCfg = { temperature: 0, maxOutputTokens: 4096 };
                         if (wantJson) genCfg.responseMimeType = 'application/json';
-                        if (useThinkingZero) genCfg.thinkingConfig = { thinkingBudget: 0 };
+                        if (useThinkingBudget) genCfg.thinkingConfig = { thinkingBudget: 1024 };
                         const r = await extRequestJson(endpoint, 'POST', { 'Content-Type': 'application/json' }, {
                             contents: [{ parts: contentParts }],
                             generationConfig: genCfg
-                        }, 18000);
+                        }, 24000);
 
                         if (r && r.ok && r.text) {
                             const j = origJsonParse(r.text);
@@ -440,8 +475,8 @@
                             }
                         } else if (r) {
                             lastAiError = `Gemini ${m}: HTTP ${r.status} ${(r.text || r.error || '').slice(0, 140)}`;
-                            if (r.status === 400 && (useThinkingZero || wantJson) && /thinkingConfig|responseMimeType|json/i.test(r.text || '')) {
-                                useThinkingZero = false;
+                            if (r.status === 400 && (useThinkingBudget || wantJson) && /thinkingConfig|responseMimeType|json/i.test(r.text || '')) {
+                                useThinkingBudget = false;
                                 if (/responseMimeType|json/i.test(r.text || '')) wantJson = false;
                                 continue;
                             }
@@ -491,7 +526,7 @@
                         const bodyObj = {
                             model,
                             messages: [{ role: 'user', content: msgContent }],
-                            temperature: 0.05
+                            temperature: 0
                         };
                         if (wantJson) bodyObj.response_format = { type: 'json_object' };
                         const r = await extRequestJson(endpoint, 'POST', {
@@ -560,6 +595,23 @@
         return raw;
     }
 
+    function inferMimeFromUrl(url, rawContentType = '', fallback = 'application/octet-stream') {
+        const ct = String(rawContentType || '').split(';')[0].trim().toLowerCase();
+        if (ct && !/^(application\/octet-stream|binary\/octet-stream|text\/plain|text\/html)$/.test(ct)) {
+            return ct;
+        }
+        const u = String(url || '').toLowerCase();
+        if (/\.mp3(\?|$)/.test(u)) return 'audio/mpeg';
+        if (/\.wav(\?|$)/.test(u)) return 'audio/wav';
+        if (/\.ogg(\?|$)/.test(u)) return 'audio/ogg';
+        if (/\.m4a(\?|$)/.test(u)) return 'audio/mp4';
+        if (/\.png(\?|$)/.test(u)) return 'image/png';
+        if (/\.jpe?g(\?|$)/.test(u)) return 'image/jpeg';
+        if (/\.webp(\?|$)/.test(u)) return 'image/webp';
+        if (/\.gif(\?|$)/.test(u)) return 'image/gif';
+        return fallback;
+    }
+
     async function fetchMediaBase64(url) {
         const absUrl = resolveAbsoluteMediaUrl(url);
         if (!absUrl || !IOE.net?.requestExternal) return null;
@@ -577,7 +629,7 @@
             try {
                 const r = await IOE.net.requestExternal(u, { method: 'GET', responseType: 'base64', timeoutMs: 14000 });
                 if (r?.ok && r.base64) {
-                    const out = { base64: r.base64, contentType: r.contentType || '' };
+                    const out = { base64: r.base64, contentType: inferMimeFromUrl(u, r.contentType || '', '') };
                     if (mediaBase64Cache.size >= 24) {
                         const firstK = mediaBase64Cache.keys().next().value;
                         mediaBase64Cache.delete(firstK);
@@ -618,8 +670,8 @@
         if (provider === 'groq') {
             const hasImgs = Array.isArray(imageDataUrls) && imageDataUrls.length > 0;
             const groqModels = hasImgs
-                ? ['meta-llama/llama-4-scout-17b-16e-instruct', 'meta-llama/llama-4-maverick-17b-128e-instruct', 'llama-3.3-70b-versatile']
-                : ['llama-3.3-70b-versatile', 'meta-llama/llama-4-scout-17b-16e-instruct', 'qwen/qwen3-32b', 'llama-3.1-8b-instant'];
+                ? ['meta-llama/llama-4-maverick-17b-128e-instruct', 'meta-llama/llama-4-scout-17b-16e-instruct', 'llama-3.3-70b-versatile']
+                : ['llama-3.3-70b-versatile', 'meta-llama/llama-4-maverick-17b-128e-instruct', 'qwen/qwen3-32b', 'llama-3.1-8b-instant'];
             return await callOpenAiCompat('https://api.groq.com/openai/v1/chat/completions', apiKey, groqModels, prompt, true, 'groq', imageDataUrls);
         }
         return await callOpenAiCompat('https://openrouter.ai/api/v1/chat/completions', apiKey, [
@@ -633,7 +685,7 @@
     function resolveOptionAnswer(rawAns, options = [], chosenIndex = null) {
         let ans = String(rawAns || '').trim();
         if (!Array.isArray(options) || options.length === 0) return ans;
-        const cleanOpts = options.map(stripOptionPrefix);
+        const cleanOpts = cleanOptionList(options);
         // Handle True/False normalization when options are explicitly True & False
         if (cleanOpts.length === 2 && cleanOpts.some(o => /^true$/i.test(o)) && cleanOpts.some(o => /^false$/i.test(o))) {
             const lo = ans.toLowerCase();
@@ -647,23 +699,23 @@
                 return cleanOpts[chosenIndex];
             }
         }
-        // Handle single option letter "A", "B", "C", "D" or "A."
+        // 1. Exact option match BEFORE A/B/C/D letter mapping (prevents English article "a" from mapping to Option A!)
+        const strippedAns = stripOptionPrefix(ans);
+        const exactMatch = cleanOpts.find(o => o.toLowerCase() === strippedAns.toLowerCase());
+        if (exactMatch) return exactMatch;
+        // 2. Strip emphasis brackets "[ch]air" -> "chair" when matching against plain options
+        const unbracketed = strippedAns.replace(/\[([^\]]+)\]/g, '$1');
+        const unbMatch = cleanOpts.find(o => o.replace(/\[([^\]]+)\]/g, '$1').toLowerCase() === unbracketed.toLowerCase());
+        if (unbMatch) return unbMatch;
+        // 3. Explicit valid 0-based index returned by AI (strongly preferred when AI returns index alongside paraphrase or image label)
+        if (typeof chosenIndex === 'number' && Number.isInteger(chosenIndex) && chosenIndex >= 0 && chosenIndex < cleanOpts.length) {
+            return cleanOpts[chosenIndex];
+        }
+        // 4. Single option letter "A", "B", "C", "D" or "A."
         const mLet = /^([A-Da-d])\.?$/.exec(ans);
         if (mLet) {
             const idx = mLet[1].toUpperCase().charCodeAt(0) - 65;
             if (cleanOpts[idx]) return cleanOpts[idx];
-        }
-        // Strip accidental prefix like "B. London" -> "London" if it matches an option
-        const strippedAns = stripOptionPrefix(ans);
-        const exactMatch = cleanOpts.find(o => o.toLowerCase() === strippedAns.toLowerCase());
-        if (exactMatch) return exactMatch;
-        // Strip emphasis brackets "[ch]air" -> "chair" when matching against plain options
-        const unbracketed = strippedAns.replace(/\[([^\]]+)\]/g, '$1');
-        const unbMatch = cleanOpts.find(o => o.replace(/\[([^\]]+)\]/g, '$1').toLowerCase() === unbracketed.toLowerCase());
-        if (unbMatch) return unbMatch;
-        // Fallback to explicit valid 0-based index returned by AI (e.g. image options or long sentences)
-        if (typeof chosenIndex === 'number' && Number.isInteger(chosenIndex) && chosenIndex >= 0 && chosenIndex < cleanOpts.length) {
-            return cleanOpts[chosenIndex];
         }
         return ans;
     }
@@ -695,8 +747,8 @@
         const displayOpts = (Array.isArray(mediaOpts?.displayOptions) && mediaOpts.displayOptions.length === options.length)
             ? mediaOpts.displayOptions
             : options;
-        const cleanOpts = (options || []).map(o => stripOptionPrefix(o)).filter(Boolean);
-        const promptOpts = (displayOpts || []).map(o => stripOptionPrefix(o)).filter(Boolean);
+        const cleanOpts = cleanOptionList(options || []);
+        const promptOpts = cleanOptionList(displayOpts || []);
         const optsText = promptOpts.length
             ? `\nOptions:\n${promptOpts.map((o, i) => `${i} (${String.fromCharCode(65 + i)}). ${o}`).join('\n')}`
             : '';
@@ -742,38 +794,65 @@
         }
 
         const isTrueFalse = cleanOpts.length === 2 && cleanOpts.some(o => /^true$/i.test(o)) && cleanOpts.some(o => /^false$/i.test(o));
-        const hasUnderlinedBracket = /\[[a-zA-Z]{1,6}\]/.test(qText + ' ' + promptOpts.join(' '));
-        const emphasisHint = hasUnderlinedBracket
-            ? '\nIMPORTANT: Square brackets like [ch] or [s] mark the UNDERLINED part of a word for pronunciation/error-identification questions. Compare exact IPA sounds of the bracketed letters in "reason" first.'
-            : '';
+        const combinedTxt = `${qText} ${promptOpts.join(' ')}`;
+        const hasUnderlinedBracket = /\[[a-zA-Z]{1,6}\]/.test(combinedTxt);
+        const isPronunciationQ = hasUnderlinedBracket || /(pronounced differently|different sound|underlined part.*pronounc|phát âm khác)/i.test(qText);
+        const isStressQ = /(stress pattern|stressed differently|primary stress|main stress|trọng âm)/i.test(qText);
+        const isOppositeQ = /\b(OPPOSITE|antonym|trái nghĩa)\b/i.test(qText);
+        const isClosestQ = /\b(CLOSEST|synonym|đồng nghĩa|same meaning)\b/i.test(qText);
+        const isOddOneOutQ = /(odd one out|different from the others|khác loại)/i.test(qText);
+        const isErrorIdQ = /(needs? correction|incorrect part|mistake|error in the|underlined part.*incorrect|tìm lỗi sai)/i.test(qText);
+
+        const categoryHints = [];
+        if (isPronunciationQ) {
+            categoryHints.push('PRONUNCIATION: Square brackets like [ch] or [ed] mark the UNDERLINED letters. In "reason", write the exact IPA phoneme of the underlined part for EVERY option (e.g. A:/tʃ/, B:/k/, C:/tʃ/, D:/tʃ/) BEFORE choosing the unique different sound.');
+        }
+        if (isStressQ) {
+            categoryHints.push('WORD STRESS: In "reason", break EVERY option into syllables and mark its primary stress position (1st/2nd/3rd syllable, e.g. A: \'ta-ble (1), B: po-\'lice (2)) BEFORE choosing the word with a different stress pattern.');
+        }
+        if (isOppositeQ) {
+            categoryHints.push('OPPOSITE MEANING (ANTONYM): You MUST pick the ANTONYM (opposite meaning), NOT a synonym!');
+        } else if (isClosestQ) {
+            categoryHints.push('CLOSEST MEANING (SYNONYM): You MUST pick the SYNONYM (closest meaning), NOT an antonym!');
+        }
+        if (isOddOneOutQ) {
+            categoryHints.push('ODD ONE OUT: In "reason", classify the exact part of speech / semantic group of ALL 4 options BEFORE choosing the one that does not belong.');
+        }
+        if (isErrorIdQ) {
+            categoryHints.push('ERROR IDENTIFICATION: Inspect EVERY underlined part carefully for subject-verb agreement, tense, preposition, article, word form, or parallel structure, and state the correction in "reason".');
+        }
+        const emphasisHint = categoryHints.length ? ('\n' + categoryHints.join('\n')) : '';
 
         let instruction = '';
-        let jsonSpec = '{"reason": "brief 1-line grammar/IPA/context verification", "answer": "..."}';
+        let jsonSpec = '{"reason": "brief step-by-step grammar/IPA/context verification", "answer": "..."}';
         const blankLens = Array.isArray(mediaOpts?.blankLengths) ? mediaOpts.blankLengths.map(n => Number(n || 0)) : [];
+        let promptQText = qText;
         if (taskHint === 'multiblank' && blankLens.length > 0) {
+            promptQText = annotateBlanksWithLengths(qText, blankLens);
             const specLines = blankLens.map((n, i) => `- Blank ${i + 1}: EXACTLY ${n} character(s)`).join('\n');
-            instruction = `Task: Fill ALL ${blankLens.length} blank(s) marked by underscores ("_") in this Vietnamese IOE English sentence rewrite / fill-in-the-blank question with 100% accuracy.\nSTRICT EXACT CHARACTER LENGTHS REQUIRED:\n${specLines}\nRules:\n- Count EVERY SINGLE LETTER carefully! Each entry in "blanks" MUST have the EXACT character length specified above.\n- If a blank is inside a partial word (e.g. sc__ol for 2 chars), put the full word in "fullWords" and ONLY the missing letters in "blanks".\n- If a blank is a whole word (e.g. ____ for 4 chars), put that exact 4-letter English word in "blanks".\n- Also provide "answer" as the blanks joined by "|".`;
-            jsonSpec = `{"reason": "short grammar/rewrite check with letter counts", "fullWords": ["word1", "word2"], "blanks": ["w1", "w2"], "answer": "w1|w2"}`;
+            instruction = `Task: Fill ALL ${blankLens.length} blank(s) marked by underscores ("_") in this Vietnamese IOE English sentence rewrite / fill-in-the-blank question with 100% accuracy.\nSTRICT EXACT CHARACTER LENGTHS REQUIRED:\n${specLines}\nRules:\n- Count EVERY SINGLE LETTER (including apostrophes/hyphens if any) in "reason" (e.g. l-a-s-t = 4, t-a-l-k-e-d = 6). Each entry in "blanks" MUST have the EXACT character length specified above.\n- If underscores appear INSIDE a partial word (e.g. sc__(2 chars)ol), put the complete word in "fullWords" ("school") and ONLY the missing letters in "blanks" ("ho").\n- If a blank is a whole word (e.g. ____(4 chars)), put that exact 4-letter English word in "blanks".\n- Match natural English capitalization (capital at sentence start / proper nouns, lowercase mid-sentence).\n- Provide "answer" as the blanks joined by "|".`;
+            jsonSpec = `{"reason": "grammar/rewrite verification + exact letter count per blank", "fullWords": ["word1", "word2"], "blanks": ["w1", "w2"], "answer": "w1|w2"}`;
         } else if (taskHint === 'reorder') {
-            instruction = `Task: Reorder ALL ${cleanOpts.length} numbered word/phrase blocks below into ONE 100% grammatically natural English sentence.\nNumbered blocks:\n${cleanOpts.map((b, i) => `${i}: ${b}`).join('\n')}\nRules:\n- You MUST use EVERY index from 0 to ${cleanOpts.length - 1} EXACTLY ONCE.\n- Do NOT add, drop, split, or paraphrase any word.\n- Verify punctuation (period/question mark at the end) and capitalization (capital letter at start).`;
-            jsonSpec = `{"reason": "short grammar check", "order": [0, 1, ...], "answer": "full exact sentence"}`;
+            instruction = `Task: Reorder ALL ${cleanOpts.length} numbered word/phrase blocks below into ONE 100% grammatically natural English sentence.\nNumbered blocks:\n${cleanOpts.map((b, i) => `${i}: ${b}`).join('\n')}\nRules:\n- You MUST use EVERY index from 0 to ${cleanOpts.length - 1} EXACTLY ONCE.\n- Do NOT add, drop, split, or paraphrase any word.\n- Check English word order carefully: Statement (S + Adv + V + O + Manner + Place + Time), Question (WH + aux + S + V?), Exclamation (What a/an + adj + N! / How + adj + S + V!).\n- Capitalized block goes first; punctuation block (., ?, !) goes at the end.\n- In "reason", verify the assembled sentence word-by-word and confirm "order" has length ${cleanOpts.length}.`;
+            jsonSpec = `{"reason": "syntax check & verification", "order": [0, 1, ...], "answer": "full exact sentence"}`;
         } else if (taskHint === 'pairs') {
             instruction = `Task: Match ALL ${cleanOpts.length} numbered cards below into ${Math.floor(cleanOpts.length / 2)} exact pairs.\nCards:\n${cleanOpts.map((c, i) => `${i}: ${c}`).join('\n')}\nRules: Every index 0..${cleanOpts.length - 1} must appear once. Return both index pairs and exact card text pairs.`;
             jsonSpec = `{"pairs": [[0, 3], [1, 2]], "answer": [["cardA", "cardB"], ...]}`;
         } else if (taskHint === 'blank' && mediaOpts?.maxInput > 0) {
-            instruction = `Task: Fill the missing letter(s) represented by underscores ("_") in this Vietnamese IOE English question.\nRequired character length: EXACTLY ${mediaOpts.maxInput} character(s).\n- First determine the complete English word ("fullWord") that fits the sentence/audio/image context.\n- If the whole word is underscores (e.g. _____ with ${mediaOpts.maxInput} underscores), "answer" is the full ${mediaOpts.maxInput}-letter word.\n- If partial letters are already given (e.g. sc__ol or t_m_rrow), "answer" MUST contain ONLY the ${mediaOpts.maxInput} missing letter(s) in order.`;
-            jsonSpec = `{"reason": "brief context check", "fullWord": "complete word", "answer": "exact ${mediaOpts.maxInput} chars"}`;
+            promptQText = annotateBlanksWithLengths(qText, [mediaOpts.maxInput]);
+            instruction = `Task: Fill the missing letter(s) represented by underscores ("_") in this Vietnamese IOE English question.\nRequired character length: EXACTLY ${mediaOpts.maxInput} character(s).\n- First determine the complete English word ("fullWord") from sentence/audio/image context and verify its exact spelling and letter count in "reason".\n- If the whole word is underscores (e.g. _____(${mediaOpts.maxInput} chars)), "answer" is the full ${mediaOpts.maxInput}-letter word.\n- If partial letters are already given (e.g. sc__(2 chars)ol or t_(1 char)m_(1 char)rrow), "answer" MUST contain ONLY the ${mediaOpts.maxInput} missing letter(s) in exact left-to-right order.`;
+            jsonSpec = `{"reason": "context & letter-by-letter count", "fullWord": "complete word", "answer": "exact ${mediaOpts.maxInput} chars"}`;
         } else if (isTrueFalse) {
-            instruction = `Task: Decide whether the statement is True or False (use the Listening Audio, Audio Transcript, Image, or Passage if provided; otherwise verify carefully).\nRules: "answer" MUST be strictly "True" or "False". NEVER repeat the statement sentence.`;
-            jsonSpec = `{"reason": "brief evidence from audio/passage", "answer": "True"}`;
+            instruction = `Task: Decide whether the statement is True or False based strictly on the Listening Audio, Audio Transcript, Image, or Passage provided.\nRules:\n- Check negations, numbers, names, dates, and synonyms carefully in "reason" BEFORE answering.\n- "answer" MUST be strictly "True" or "False". NEVER repeat the statement sentence.`;
+            jsonSpec = `{"reason": "exact evidence from audio/passage/image", "answer": "True"}`;
         } else if (cleanOpts.length > 0) {
-            instruction = `Solve this Vietnamese Olympic English (IOE) multiple-choice question with 100% accuracy.${emphasisHint}\nAnalyze carefully in "reason" BEFORE choosing the winning option.\nReturn the exact 0-based "index" AND exact verbatim option text in "answer" (without A./B./C./D. prefix).`;
-            jsonSpec = `{"reason": "short step-by-step check", "index": 0, "answer": "exact option text"}`;
+            instruction = `You are a national-level Vietnamese Olympic English (IOE) champion solving this multiple-choice question with 100% accuracy.${emphasisHint}\nAnalyze EVERY option carefully in "reason" BEFORE selecting the single best answer.\nReturn the exact 0-based "index" AND exact verbatim option text in "answer" (without A./B./C./D. prefix).`;
+            jsonSpec = `{"reason": "step-by-step elimination & verification", "index": 0, "answer": "exact option text"}`;
         } else {
             instruction = `Solve this Vietnamese Olympic English (IOE) question with 100% accuracy.${emphasisHint}\nIf fill in the blank, return ONLY the missing word or phrase (do NOT repeat the full sentence).\nIf word reordering, return ONLY the full reordered English sentence.`;
         }
 
-        const prompt = `${instruction}\nReturn ONLY valid raw JSON matching ${jsonSpec} with NO markdown fences.\nQuestion: ${qText}${audioTranscriptNote}${optsText}${wrongNote}`;
+        const prompt = `${instruction}\nReturn ONLY valid raw JSON matching ${jsonSpec} with NO markdown fences.\nQuestion: ${promptQText}${audioTranscriptNote}${optsText}${wrongNote}`;
 
         try {
             const raw = await callAiRaw(prompt, inlineParts, imageDataUrls);
@@ -808,24 +887,24 @@
                     ? aiBlanks
                     : splitMultiBlankString(extracted, blankLens.length);
                 let aligned = alignMultiBlanks(qText, rawArr, blankLens, Array.isArray(aiFullWords) ? aiFullWords : []);
-                const badIndices = blankLens.map((len, i) => (len > 0 && String(aligned[i] || '').length !== len) ? i : -1).filter(i => i >= 0);
+                let badIndices = blankLens.map((len, i) => (len > 0 && String(aligned[i] || '').length !== len) ? i : -1).filter(i => i >= 0);
 
-                // Automatic 1-shot length self-correction retry if any blank has wrong character count
-                if (badIndices.length > 0) {
+                // Up to 2 automatic length self-correction retries if any blank has wrong character count
+                for (let attempt = 0; attempt < 2 && badIndices.length > 0; attempt++) {
                     const feedback = badIndices.map(i => `Blank ${i + 1} MUST be EXACTLY ${blankLens[i]} chars (you gave "${aligned[i] || ''}" which has ${String(aligned[i] || '').length} chars)`).join('; ');
-                    const retryPrompt = `${prompt}\n\nCORRECTION REQUIRED: Your previous blanks ${JSON.stringify(aligned)} had wrong character length(s): ${feedback}.\nThink of the exact English word(s) with the exact required letter count and return corrected raw JSON.`;
+                    const retryPrompt = `${prompt}\n\nCORRECTION REQUIRED (Attempt ${attempt + 1}): Your previous blanks ${JSON.stringify(aligned)} had wrong character length(s): ${feedback}.\nSpell out each letter and count carefully so every blank matches its exact character length, then return corrected raw JSON.`;
                     const retryRaw = await callAiRaw(retryPrompt, inlineParts, imageDataUrls);
-                    if (retryRaw) {
-                        const rp = extractJsonPayload(retryRaw);
-                        const rArr = Array.isArray(rp?.blanks) && rp.blanks.length === blankLens.length
-                            ? rp.blanks
-                            : splitMultiBlankString(rp?.answer || retryRaw, blankLens.length);
-                        const rAligned = alignMultiBlanks(qText, rArr, blankLens, Array.isArray(rp?.fullWords) ? rp.fullWords : []);
-                        const rBad = blankLens.filter((len, i) => len > 0 && String(rAligned[i] || '').length !== len).length;
-                        if (rBad < badIndices.length) {
-                            aligned = rAligned;
-                            if (rp?.reason) aiReason = rp.reason;
-                        }
+                    if (!retryRaw) break;
+                    const rp = extractJsonPayload(retryRaw);
+                    const rArr = Array.isArray(rp?.blanks) && rp.blanks.length === blankLens.length
+                        ? rp.blanks
+                        : splitMultiBlankString(rp?.answer || retryRaw, blankLens.length);
+                    const rAligned = alignMultiBlanks(qText, rArr, blankLens, Array.isArray(rp?.fullWords) ? rp.fullWords : []);
+                    const rBadIndices = blankLens.map((len, i) => (len > 0 && String(rAligned[i] || '').length !== len) ? i : -1).filter(i => i >= 0);
+                    if (rBadIndices.length < badIndices.length) {
+                        aligned = rAligned;
+                        badIndices = rBadIndices;
+                        if (rp?.reason) aiReason = rp.reason;
                     }
                 }
                 return { answer: aligned.join('|'), blanks: aligned, reason: aiReason };
@@ -857,7 +936,22 @@
             }
 
             if (taskHint === 'blank' && mediaOpts?.maxInput > 0) {
-                const fixedBlank = extractMissingLetters(qText, extracted, mediaOpts.maxInput, aiFullWord);
+                let fixedBlank = extractMissingLetters(qText, extracted, mediaOpts.maxInput, aiFullWord);
+                const rawLenBad = (extracted.length !== mediaOpts.maxInput && (!aiFullWord || fixedBlank === extracted.slice(0, mediaOpts.maxInput)));
+                if (fixedBlank.length !== mediaOpts.maxInput || rawLenBad) {
+                    const retryPrompt = `${prompt}\n\nCORRECTION REQUIRED: Your previous answer "${extracted}" (fullWord="${aiFullWord}") did not match EXACTLY ${mediaOpts.maxInput} missing character(s). Count every letter carefully and return corrected raw JSON.`;
+                    const retryRaw = await callAiRaw(retryPrompt, inlineParts, imageDataUrls);
+                    if (retryRaw) {
+                        const rp = extractJsonPayload(retryRaw);
+                        const rAns = String(rp?.answer || '').trim();
+                        const rFw = String(rp?.fullWord || '').trim();
+                        const rFixed = extractMissingLetters(qText, rAns, mediaOpts.maxInput, rFw);
+                        if (rFixed.length === mediaOpts.maxInput) {
+                            fixedBlank = rFixed;
+                            if (rp?.reason) aiReason = rp.reason;
+                        }
+                    }
+                }
                 return { answer: fixedBlank, reason: aiReason };
             }
 
@@ -928,7 +1022,7 @@
         { pattern: /depend(?:s|ed|ing)?\s+(?:\(\d+\)|_{2,}|\.{3,})/i, word: 'on' },
         { pattern: /rel(?:y|ies|ied|ying)\s+(?:\(\d+\)|_{2,}|\.{3,})/i, word: 'on' },
         { pattern: /interested\s+(?:\(\d+\)|_{2,}|\.{3,})/i, word: 'in' },
-        { pattern: /good\s+(?:\(\d+\)|_{2,}|\.{3,})/i, word: 'at' },
+        { pattern: /good\s+(?:\(\d+\)|_{2,}|\.{3,})(?!\s+(?:for|to|health|body|you|us|them|him|her|environment|people)\b)/i, word: 'at' },
         { pattern: /look forward\s+(?:\(\d+\)|_{2,}|\.{3,})/i, word: 'to' },
         { pattern: /take care\s+(?:\(\d+\)|_{2,}|\.{3,})/i, word: 'of' },
         { pattern: /keen\s+(?:\(\d+\)|_{2,}|\.{3,})/i, word: 'on' },
@@ -942,7 +1036,7 @@
         if (!word) return '';
         const clean = String(word).trim();
         if (!Array.isArray(options) || options.length === 0) return clean;
-        const cleanOpts = options.map(o => stripOptionPrefix(o)).filter(Boolean);
+        const cleanOpts = cleanOptionList(options);
         // Letter A/B/C/D
         if (/^[A-Da-d]\.?$/.test(clean)) {
             const idx = clean[0].toUpperCase().charCodeAt(0) - 65;
@@ -961,21 +1055,23 @@
 
         async function queryRows(targetRows) {
             const rowsFormatted = targetRows.map(r => {
-                const optsStr = Array.isArray(r.options) && r.options.length
-                    ? r.options.map((o, idx) => `${String.fromCharCode(65 + idx)}. ${stripOptionPrefix(o)}`).join(' | ')
+                const cleanedRow = cleanOptionList(r.options || []);
+                const optsStr = cleanedRow.length
+                    ? cleanedRow.map((o, idx) => `${String.fromCharCode(65 + idx)}. ${o}`).join(' | ')
                     : '(fill in the exact missing word)';
                 return `Blank (${r.index || r.rowNumber}): ${optsStr}`;
             }).filter(Boolean).join('\n');
 
-            const prompt = `You are an expert English teacher solving a Vietnamese Olympic English (IOE) Cloze Test with 100% accuracy.\nPassage:\n${passageText}\n\n${rowsFormatted ? `Candidate choices:\n${rowsFormatted}\n` : ''}Rules:\n- Check grammar, tense, collocations, prepositions, and sentence meaning carefully for EVERY numbered blank.\n- When candidate choices are listed, choose ONLY from the listed choices verbatim (no A./B./C./D. prefix).\nReturn ONLY raw JSON object mapping blank string number to chosen exact word, e.g. {"1":"word1","2":"word2"}.`;
+            const prompt = `You are a national-level English Olympiad teacher solving a Vietnamese IOE Cloze Test with 100% accuracy.\nPassage:\n${passageText}\n\n${rowsFormatted ? `Candidate choices:\n${rowsFormatted}\n` : ''}Rules:\n- Read the ENTIRE passage first. For EVERY numbered blank, verify grammar, tense, subject-verb agreement, collocations, prepositions, and sentence meaning in "reason" BEFORE picking the answer.\n- When candidate choices are listed, choose ONLY from the listed choices verbatim (no A./B./C./D. prefix).\nReturn ONLY raw JSON matching {"reason":"brief per-blank check","answers":{"1":"word1","2":"word2"}}.`;
 
             try {
                 const raw = await callAiRaw(prompt);
                 if (!raw) return {};
                 const parsed = extractJsonPayload(raw);
                 if (!parsed) return {};
+                const ansMap = (parsed.answers && typeof parsed.answers === 'object' && !Array.isArray(parsed.answers)) ? parsed.answers : parsed;
                 const result = {};
-                for (const [k, v] of Object.entries(parsed)) {
+                for (const [k, v] of Object.entries(ansMap)) {
                     if (!/^\d+$/.test(String(k).trim())) continue;
                     const r = targetRows.find(row => String(row.index || row.rowNumber) === String(k).trim());
                     const matched = matchClozeOption(v, r?.options || []);
@@ -1097,19 +1193,21 @@
             }
         }
 
-        // 3. Collocation CAS Matching (strictly scoped to the local window around blank (rowIdx))
-        for (const row of rows) {
-            const rowIdx = String(row.index || row.rowNumber || '');
-            if (!rowIdx || outAnswers[rowIdx]) continue;
-            const localWin = extractBlankWindow(passageText, rowIdx);
-            if (!localWin) continue;
-            const opts = (row.options || []).map(o => stripOptionPrefix(o));
-            for (const col of COMMON_COLLOCATIONS) {
-                const scopedSrc = col.pattern.source.replace(/\\\(\\d\+\\\)/g, `\\(\\s*${rowIdx}\\s*\\)`);
-                const scopedRx = new RegExp(scopedSrc, 'i');
-                if (scopedRx.test(localWin)) {
-                    const matchedOpt = opts.find(o => o.toLowerCase() === col.word.toLowerCase());
-                    if (matchedOpt) { outAnswers[rowIdx] = matchedOpt; break; }
+        // 3. Collocation CAS Matching (offline fallback only when no AI API key is configured, so AI always reads full passage context)
+        if (!(IOE.featureConfigs?.apiKey || '').trim()) {
+            for (const row of rows) {
+                const rowIdx = String(row.index || row.rowNumber || '');
+                if (!rowIdx || outAnswers[rowIdx]) continue;
+                const localWin = extractBlankWindow(passageText, rowIdx);
+                if (!localWin) continue;
+                const opts = (row.options || []).map(o => stripOptionPrefix(o));
+                for (const col of COMMON_COLLOCATIONS) {
+                    const scopedSrc = col.pattern.source.replace(/\\\(\\d\+\\\)/g, `\\(\\s*${rowIdx}\\s*\\)`);
+                    const scopedRx = new RegExp(scopedSrc, 'i');
+                    if (scopedRx.test(localWin)) {
+                        const matchedOpt = opts.find(o => o.toLowerCase() === col.word.toLowerCase());
+                        if (matchedOpt) { outAnswers[rowIdx] = matchedOpt; break; }
+                    }
                 }
             }
         }
@@ -1631,6 +1729,8 @@
         testAiKey,
         generate0msThinking,
         preserveEmphasisText,
+        annotateBlanksWithLengths,
+        inferMimeFromUrl,
         extractMissingLetters,
         alignMultiBlanks,
         splitMultiBlankString,

@@ -8,8 +8,10 @@
         return !!IOE.license?.verifySeal?.('93e7d590b85d867a');
     }
 
-    function stripOptPrefix(s) {
-        return String(s || '').replace(/^[A-Da-d][.:)\]\s_-]+/, '').trim();
+    function stripOptPrefix(s, allowBareA = false) {
+        let out = String(s || '').replace(/^[A-D]\s*[.:)\]]\s*/, '');
+        if (allowBareA) out = out.replace(/^[A-D]\s+/, '');
+        return out.replace(/\[([^\]]+)\]/g, '$1').trim();
     }
 
     function getCanvasEl() {
@@ -383,18 +385,21 @@
 
     function matchCocosButton(buttons, ansStr) {
         if (!Array.isArray(buttons) || !buttons.length || !ansStr) return null;
-        const cleanAns = stripOptPrefix(ansStr).toLowerCase();
+        const hasPairedBare = buttons.length >= 2 &&
+            buttons.some(b => /^A\s+\S/.test(String(b?.text || '').trim())) &&
+            buttons.some(b => /^B\s+\S/.test(String(b?.text || '').trim()));
+        const cleanAns = stripOptPrefix(ansStr, false).toLowerCase();
         const ansUpper = String(ansStr).trim().toUpperCase();
 
         // 1. Exact clean text equality
-        let match = buttons.find(b => stripOptPrefix(b.text).toLowerCase() === cleanAns);
+        let match = buttons.find(b => stripOptPrefix(b.text, hasPairedBare).toLowerCase() === cleanAns);
         if (match) return match;
 
         // 2. Word-boundary exact match (only length >= 2 to prevent single-char "a" matching "apple")
         if (cleanAns.length >= 2) {
             const esc = cleanAns.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
             const rx = new RegExp(`(^|\\s)${esc}(\\s|$)`, 'i');
-            match = buttons.find(b => rx.test(stripOptPrefix(b.text)));
+            match = buttons.find(b => rx.test(stripOptPrefix(b.text, hasPairedBare)));
             if (match) return match;
         }
 
@@ -414,7 +419,7 @@
         // 4. Safe substring match for >= 3 chars
         if (cleanAns.length >= 3) {
             match = buttons.find(b => {
-                const bt = stripOptPrefix(b.text).toLowerCase();
+                const bt = stripOptPrefix(b.text, hasPairedBare).toLowerCase();
                 return bt.length >= 3 && (bt.includes(cleanAns) || cleanAns.includes(bt));
             });
             if (match) return match;
@@ -2305,16 +2310,21 @@
                 }
                 tabBtns.sort((a, b) => a.num - b.num);
 
+                const qModel = textComp?.questionModel;
                 let optionImageUrls = [];
                 if (textComp?.buttons?.length) {
                     const activeBtns = textComp.buttons.filter(b => b?.node && canTraverseNode(b.node) && b.btnIdx !== 6);
                     const isTfButtons = activeBtns.filter(b => (b.btnIdx === 0 || b.btnIdx === 1) && !(b.btnTxt || b.btnContent || getNodeText(b.node))).length === 2;
                     const compBtns = activeBtns
                         .map((b, idx) => {
-                            const rawOpt = String(b.btnTxt || b.btnContent || getNodeRawText(b.node) || '').trim();
+                            const modelAns = qModel?.answearArr?.[idx];
+                            const rawOpt = String(
+                                (!isTfButtons && modelAns && !modelAns.hasImage && modelAns.content) ||
+                                b.btnTxt || b.btnContent || getNodeRawText(b.node) || ''
+                            ).trim();
                             let txt = rawOpt.replace(/<[^>]+>/g, '').trim();
                             if (!txt && isTfButtons) txt = b.btnIdx === 1 ? 'True' : (b.btnIdx === 0 ? 'False' : '');
-                            const imgUrl = String(b.btnUrl || '').trim();
+                            const imgUrl = String(b.btnUrl || (modelAns?.hasImage ? modelAns.content : '') || '').trim();
                             if (imgUrl) {
                                 optionImageUrls[idx] = imgUrl;
                                 if (!txt) txt = `[Image: ${imgUrl.split('/').pop()}]`;
@@ -2337,38 +2347,44 @@
                     if (!stemTexts.includes(t)) stemTexts.push(t);
                 }
 
-                const qModel = textComp?.questionModel;
                 const descPart = qModel?.questionDescription;
                 const contPart = qModel?.questionContent;
                 const isUrlStr = (s) => /^https?:\/\//i.test(String(s || '').trim());
+                const isAudioUrlStr = (s) => /\.(mp3|wav|ogg|m4a)(\?|$)/i.test(String(s || '').trim());
+                const isImgUrlStr = (s) => /\.(png|jpe?g|gif|webp)(\?|$)/i.test(String(s || '').trim());
                 const fmtEmph = IOE.question?.preserveEmphasisText || ((s) => String(s || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
                 const modelText = [
                     (descPart && !descPart.hasAudio && !descPart.hasImage && !isUrlStr(descPart.content)) ? fmtEmph(descPart.content) : '',
                     (contPart && !contPart.hasAudio && !contPart.hasImage && !isUrlStr(contPart.content)) ? fmtEmph(contPart.content) : ''
-                ].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+                ].filter(Boolean).join('\n').trim();
+
+                let audioUrl = String(
+                    textComp?.remoteSound ||
+                    gamePlayComp?.remoteSound ||
+                    ((descPart?.hasAudio || isAudioUrlStr(descPart?.content)) && descPart.content) ||
+                    ((contPart?.hasAudio || isAudioUrlStr(contPart?.content)) && contPart.content) ||
+                    qModel?.sound ||
+                    qModel?.audioUrl ||
+                    ''
+                ).replace(/\.MP3$/i, '.mp3').trim();
+                const imageUrl = String(
+                    textComp?.imageUrl ||
+                    ((descPart?.hasImage || isImgUrlStr(descPart?.content)) && descPart.content) ||
+                    ((contPart?.hasImage || isImgUrlStr(contPart?.content)) && contPart.content) ||
+                    qModel?.imageUrl || ''
+                ).trim();
 
                 const longPassages = stemTexts.filter(t => t.length >= 60 && (!modelText || !modelText.includes(t)));
-                const spriteClues = extractSceneSpriteClues(cocosScene);
+                const spriteClues = (!qModel && !imageUrl && optionImageUrls.length === 0) ? extractSceneSpriteClues(cocosScene) : [];
                 let qPrompt = modelText
                     ? (longPassages.length ? `[Passage]: ${longPassages.join(' ')}\nQuestion: ${modelText}` : modelText)
                     : (stemTexts.join('\n').trim() || cocosTexts.map(x => x.text).join(' ').trim());
                 if (spriteClues.length > 0) {
                     qPrompt += ` [Image hints: ${spriteClues.slice(0, 5).join(', ')}]`;
                 }
-
-                let audioUrl = String(
-                    textComp?.remoteSound ||
-                    gamePlayComp?.remoteSound ||
-                    (descPart?.hasAudio && descPart.content) ||
-                    (contPart?.hasAudio && contPart.content) ||
-                    qModel?.sound ||
-                    qModel?.audioUrl ||
-                    ''
-                ).replace(/\.MP3$/i, '.mp3').trim();
                 if (!audioUrl && /(listen|nghe|audio|sound|recording)/i.test(qPrompt) && IOE.state.lastMediaAudioUrl && (Date.now() - (IOE.state.lastMediaAudioAt || 0) < 25000)) {
                     audioUrl = IOE.state.lastMediaAudioUrl;
                 }
-                const imageUrl = String((descPart?.hasImage && descPart.content) || (contPart?.hasImage && contPart.content) || qModel?.imageUrl || '').trim();
                 const maxInput = Number(contPart?.maxInput || 0);
 
                 const qId = qModel?.questionId ?? null;
@@ -2480,7 +2496,9 @@
 
                     // b. Click matched multiple-choice / True-False button cleanly (+ tab advance or separate Submit)
                     if (optBtns.length > 0) {
-                        let matchedBtn = matchCocosButton(optBtns, ansStr);
+                        let matchedBtn = (optionImageUrls.length > 0 && typeof meta.index === 'number' && optBtns[meta.index])
+                            ? optBtns[meta.index]
+                            : matchCocosButton(optBtns, ansStr);
                         if (!matchedBtn && typeof meta.index === 'number' && optBtns[meta.index]) {
                             matchedBtn = optBtns[meta.index];
                         }

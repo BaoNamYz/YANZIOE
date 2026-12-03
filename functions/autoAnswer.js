@@ -385,7 +385,7 @@
     }
 
     function stripPrefix(s) {
-        return String(s || '').replace(/^[A-Da-d][.:)\]\s_-]+/, '').replace(/\[([^\]]+)\]/g, '$1').trim();
+        return String(s || '').replace(/^[A-D]\s*[.:)\]]\s*/, '').replace(/\[([^\]]+)\]/g, '$1').trim();
     }
 
     function fillAnswer(ans, area = null, meta = null) {
