@@ -954,21 +954,24 @@
                 IOE.state.questStartedAt = Date.now();
             }
 
+            const isAudioUrlStr = (s) => /\.(mp3|wav|ogg|m4a)(\?|$)/i.test(String(s || '').trim());
+            const isImgUrlStr = (s) => /\.(png|jpe?g|gif|webp)(\?|$)/i.test(String(s || '').trim());
+            const qModelHasAudio = !!(descPart?.hasAudio || contPart?.hasAudio || isAudioUrlStr(descPart?.content) || isAudioUrlStr(contPart?.content) || qModel?.sound || qModel?.audioUrl);
+            const qModelHasImage = !!(descPart?.hasImage || contPart?.hasImage || isImgUrlStr(descPart?.content) || isImgUrlStr(contPart?.content) || qModel?.imageUrl);
             let audioUrl = String(
-                textComp?.remoteSound ||
-                gamePlayComp?.remoteSound ||
-                (descPart?.hasAudio && descPart.content) ||
-                (contPart?.hasAudio && contPart.content) ||
-                qModel?.sound || qModel?.audioUrl || ''
+                ((descPart?.hasAudio || isAudioUrlStr(descPart?.content)) && descPart.content) ||
+                ((contPart?.hasAudio || isAudioUrlStr(contPart?.content)) && contPart.content) ||
+                qModel?.sound || qModel?.audioUrl ||
+                ((!qModel || qModelHasAudio) ? (textComp?.remoteSound || gamePlayComp?.remoteSound || '') : '')
             ).replace(/\.MP3$/i, '.mp3').trim();
             if (!audioUrl && /(listen|nghe|audio|sound|recording)/i.test(qPrompt) && IOE.state.lastMediaAudioUrl && (Date.now() - (IOE.state.lastMediaAudioAt || 0) < 25000)) {
                 audioUrl = IOE.state.lastMediaAudioUrl;
             }
             const imageUrl = String(
-                textComp?.imageUrl ||
-                (descPart?.hasImage && descPart.content) ||
-                (contPart?.hasImage && contPart.content) ||
-                qModel?.imageUrl || ''
+                ((descPart?.hasImage || isImgUrlStr(descPart?.content)) && descPart.content) ||
+                ((contPart?.hasImage || isImgUrlStr(contPart?.content)) && contPart.content) ||
+                qModel?.imageUrl ||
+                ((!qModel || qModelHasImage) ? (textComp?.imageUrl || '') : '')
             ).trim();
 
             ddvRef = dienDoanVanComp;
@@ -2314,16 +2317,19 @@
                 let optionImageUrls = [];
                 if (textComp?.buttons?.length) {
                     const activeBtns = textComp.buttons.filter(b => b?.node && canTraverseNode(b.node) && b.btnIdx !== 6);
-                    const isTfButtons = activeBtns.filter(b => (b.btnIdx === 0 || b.btnIdx === 1) && !(b.btnTxt || b.btnContent || getNodeText(b.node))).length === 2;
+                    const isTfButtons = qModel?.questionType === 1 || (activeBtns.length === 2 && activeBtns.every(b => b.btnIdx === 0 || b.btnIdx === 1));
                     const compBtns = activeBtns
                         .map((b, idx) => {
+                            if (isTfButtons && (b.btnIdx === 0 || b.btnIdx === 1)) {
+                                const tfTxt = b.btnIdx === 1 ? 'True' : 'False';
+                                return { node: b.node, text: tfTxt, rawText: tfTxt, btnComp: b, name: b.node.name || '' };
+                            }
                             const modelAns = qModel?.answearArr?.[idx];
                             const rawOpt = String(
-                                (!isTfButtons && modelAns && !modelAns.hasImage && modelAns.content) ||
+                                (modelAns && !modelAns.hasImage && modelAns.content) ||
                                 b.btnTxt || b.btnContent || getNodeRawText(b.node) || ''
                             ).trim();
                             let txt = rawOpt.replace(/<[^>]+>/g, '').trim();
-                            if (!txt && isTfButtons) txt = b.btnIdx === 1 ? 'True' : (b.btnIdx === 0 ? 'False' : '');
                             const imgUrl = String(b.btnUrl || (modelAns?.hasImage ? modelAns.content : '') || '').trim();
                             if (imgUrl) {
                                 optionImageUrls[idx] = imgUrl;
@@ -2358,23 +2364,24 @@
                     (contPart && !contPart.hasAudio && !contPart.hasImage && !isUrlStr(contPart.content)) ? fmtEmph(contPart.content) : ''
                 ].filter(Boolean).join('\n').trim();
 
+                const qModelHasAudio = !!(descPart?.hasAudio || contPart?.hasAudio || isAudioUrlStr(descPart?.content) || isAudioUrlStr(contPart?.content) || qModel?.sound || qModel?.audioUrl);
+                const qModelHasImage = !!(descPart?.hasImage || contPart?.hasImage || isImgUrlStr(descPart?.content) || isImgUrlStr(contPart?.content) || qModel?.imageUrl);
                 let audioUrl = String(
-                    textComp?.remoteSound ||
-                    gamePlayComp?.remoteSound ||
                     ((descPart?.hasAudio || isAudioUrlStr(descPart?.content)) && descPart.content) ||
                     ((contPart?.hasAudio || isAudioUrlStr(contPart?.content)) && contPart.content) ||
                     qModel?.sound ||
                     qModel?.audioUrl ||
-                    ''
+                    ((!qModel || qModelHasAudio) ? (textComp?.remoteSound || gamePlayComp?.remoteSound || '') : '')
                 ).replace(/\.MP3$/i, '.mp3').trim();
                 const imageUrl = String(
-                    textComp?.imageUrl ||
                     ((descPart?.hasImage || isImgUrlStr(descPart?.content)) && descPart.content) ||
                     ((contPart?.hasImage || isImgUrlStr(contPart?.content)) && contPart.content) ||
-                    qModel?.imageUrl || ''
+                    qModel?.imageUrl ||
+                    ((!qModel || qModelHasImage) ? (textComp?.imageUrl || '') : '')
                 ).trim();
 
-                const longPassages = stemTexts.filter(t => t.length >= 60 && (!modelText || !modelText.includes(t)));
+                const modelPlain = modelText.replace(/\[([^\]]+)\]/g, '$1');
+                const longPassages = stemTexts.filter(t => t.length >= 60 && (!modelPlain || !modelPlain.includes(t)));
                 const spriteClues = (!qModel && !imageUrl && optionImageUrls.length === 0) ? extractSceneSpriteClues(cocosScene) : [];
                 let qPrompt = modelText
                     ? (longPassages.length ? `[Passage]: ${longPassages.join(' ')}\nQuestion: ${modelText}` : modelText)

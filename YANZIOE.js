@@ -1,4 +1,4 @@
-/* YANZIOE VIP v1.3.3 */
+/* YANZIOE VIP v1.3.4 */
 (function() {
     const _w = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
     const _sym = Symbol.for('yanz.ioe.core');
@@ -278,7 +278,7 @@
 
     let _devHarnessLicensed = false;
     const ioeState = {
-        version: '1.3.3',
+        version: '1.3.4',
         events,
         toast,
         delay,
@@ -1226,8 +1226,24 @@
         const tokRx = /[a-zA-Z']*_[a-zA-Z'_]*/g;
         let tm;
         while ((tm = tokRx.exec(qClean)) !== null) {
-            const uCount = (tm[0].match(/_/g) || []).length;
-            if (uCount > 0) tokens.push({ token: tm[0], uCount });
+            const runs = tm[0].match(/_+/g) || [];
+            const uCount = runs.reduce((a, b) => a + b.length, 0);
+            if (uCount > 0) tokens.push({ token: tm[0], uCount, runLens: runs.map(r => r.length) });
+        }
+
+        // Map each blank index to its enclosing token & run offset (handles multi-run words like "d_ct_r" -> [1, 1])
+        const blankTokenInfo = new Array(lens.length).fill(null);
+        let bCursor = 0;
+        for (const tk of tokens) {
+            if (bCursor + tk.runLens.length <= lens.length &&
+                tk.runLens.every((rl, k) => lens[bCursor + k] === rl)) {
+                let charOff = 0;
+                for (let k = 0; k < tk.runLens.length; k++) {
+                    blankTokenInfo[bCursor + k] = { token: tk.token, uCount: tk.uCount, charOff, runLen: tk.runLens[k], multiRun: tk.runLens.length > 1 };
+                    charOff += tk.runLens[k];
+                }
+                bCursor += tk.runLens.length;
+            }
         }
 
         const out = [];
@@ -1237,9 +1253,16 @@
             const fw = String(fullWords[i] ?? '').trim();
             let val = cand;
             if (need > 0) {
-                const localMask = tokens[i]?.uCount === need ? tokens[i].token : '';
-                if (localMask && /[a-zA-Z]/.test(localMask)) {
-                    val = extractMissingLetters(localMask, cand, need, fw);
+                const info = blankTokenInfo[i];
+                if (info && /[a-zA-Z]/.test(info.token)) {
+                    if (info.multiRun) {
+                        const extractedAll = extractMissingLetters(info.token, fw || cand, info.uCount, fw);
+                        if (extractedAll.length === info.uCount && val.length !== need) {
+                            val = extractedAll.slice(info.charOff, info.charOff + info.runLen);
+                        }
+                    } else {
+                        val = extractMissingLetters(info.token, cand, need, fw);
+                    }
                 } else if (val.length !== need) {
                     const keepHyphen = val.replace(/[^a-zA-Z0-9'-]/g, '');
                     const lettersOnly = val.replace(/[^a-zA-Z0-9']/g, '');
@@ -1551,6 +1574,19 @@
         return found;
     }
 
+    const IOE_SYSTEM_INSTRUCTION = [
+        'You are a #1 National Vietnamese IOE (Internet Olympiads of English) Gold Medalist & Cambridge C2 Proficiency examiner.',
+        'Accuracy is your ONLY priority. Never guess hastily; verify grammar, phonology, collocation, tense, and exact spelling every time.',
+        'KEY PHONOLOGY RULES (British RP / General American used in Vietnamese MOET/IOE exams):',
+        '- Final -ed: /ɪd/ after /t,d/ (plus adjectives naked, wicked, aged, learned, beloved, crooked, ragged, sacred); /t/ after voiceless /p,k,f,s,ʃ,tʃ,θ/; /d/ after all other voiced sounds.',
+        '- Final -s/-es: /ɪz/ after sibilants /s,z,ʃ,ʒ,tʃ,dʒ/; /s/ after voiceless /p,t,k,f,θ/; /z/ after all other voiced sounds.',
+        '- Word stress: suffixes -tion/-sion/-ic/-ial/-ity/-graphy/-logy/-meter stress the syllable immediately BEFORE the suffix; -ee/-eer/-ese/-ique/-esque/-oon take stress ON the suffix; 2-syllable nouns/adjectives usually stress 1st, 2-syllable verbs usually stress 2nd.',
+        '- Watch negation words (NOT, EXCEPT, INCORRECT, FALSE, OPPOSITE/ANTONYM vs CLOSEST/SYNONYM) and exact character counts on blanks.',
+        '- Always output ONLY valid raw JSON matching the requested schema.'
+    ].join('\n');
+
+    let lastUsedModelName = '';
+
     async function callGeminiApi(apiKey, prompt, expectJson = true, inlineParts = []) {
         const cacheKey = `gemini:${String(apiKey || '').slice(0, 10)}`;
         const initialModels = discoveredModelsCache.get(cacheKey)?.models || [
@@ -1567,16 +1603,22 @@
             for (const m of models) {
                 let useThinkingBudget = /gemini-2\.5|gemini-3/i.test(m);
                 let wantJson = expectJson;
-                for (let pass = 0; pass < 2; pass++) {
+                let useSysInst = true;
+                let retried429 = false;
+                for (let pass = 0; pass < 3; pass++) {
                     try {
                         const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${encodeURIComponent(apiKey)}`;
                         const genCfg = { temperature: 0, maxOutputTokens: 4096 };
                         if (wantJson) genCfg.responseMimeType = 'application/json';
-                        if (useThinkingBudget) genCfg.thinkingConfig = { thinkingBudget: 1024 };
-                        const r = await extRequestJson(endpoint, 'POST', { 'Content-Type': 'application/json' }, {
+                        if (useThinkingBudget) genCfg.thinkingConfig = { thinkingBudget: 2048 };
+                        const reqBody = {
                             contents: [{ parts: contentParts }],
                             generationConfig: genCfg
-                        }, 24000);
+                        };
+                        if (useSysInst) {
+                            reqBody.systemInstruction = { parts: [{ text: IOE_SYSTEM_INSTRUCTION }] };
+                        }
+                        const r = await extRequestJson(endpoint, 'POST', { 'Content-Type': 'application/json' }, reqBody, 26000);
 
                         if (r && r.ok && r.text) {
                             const j = origJsonParse(r.text);
@@ -1585,13 +1627,23 @@
                             const txt = nonThought || parts.map(p => p.text || '').join('').trim();
                             if (txt) {
                                 lastAiError = '';
-                                promoteWorkingModel(cacheKey, m, models);
+                                lastUsedModelName = m;
+                                // Only promote primary models (never permanently demote gemini-2.5-flash to lite after a transient 429!)
+                                if (!/lite/i.test(m) || !models.some(x => /gemini-2\.5-flash$/i.test(x))) {
+                                    promoteWorkingModel(cacheKey, m, models);
+                                }
                                 return { txt: stripReasoningTags(txt) };
                             }
                         } else if (r) {
                             lastAiError = `Gemini ${m}: HTTP ${r.status} ${(r.text || r.error || '').slice(0, 140)}`;
-                            if (r.status === 400 && (useThinkingBudget || wantJson) && /thinkingConfig|responseMimeType|json/i.test(r.text || '')) {
-                                useThinkingBudget = false;
+                            if ((r.status === 429 || r.status === 503) && !retried429 && !/lite/i.test(m)) {
+                                retried429 = true;
+                                await IOE.delay?.(1200);
+                                continue;
+                            }
+                            if (r.status === 400 && (useThinkingBudget || wantJson || useSysInst) && /thinkingConfig|responseMimeType|systemInstruction|json/i.test(r.text || '')) {
+                                if (/systemInstruction/i.test(r.text || '')) useSysInst = false;
+                                if (/thinkingConfig/i.test(r.text || '')) useThinkingBudget = false;
                                 if (/responseMimeType|json/i.test(r.text || '')) wantJson = false;
                                 continue;
                             }
@@ -1636,31 +1688,41 @@
             let authFatal = false;
             for (const model of models) {
                 let wantJson = useJsonFormat && !/gemma|free/i.test(model);
-                for (let pass = 0; pass < 2; pass++) {
+                let useSys = !/gemma/i.test(model);
+                let retried429 = false;
+                for (let pass = 0; pass < 3; pass++) {
                     try {
-                        const bodyObj = {
-                            model,
-                            messages: [{ role: 'user', content: msgContent }],
-                            temperature: 0
-                        };
+                        const msgs = useSys
+                            ? [{ role: 'system', content: IOE_SYSTEM_INSTRUCTION }, { role: 'user', content: msgContent }]
+                            : [{ role: 'user', content: msgContent }];
+                        const bodyObj = { model, messages: msgs, temperature: 0 };
                         if (wantJson) bodyObj.response_format = { type: 'json_object' };
                         const r = await extRequestJson(endpoint, 'POST', {
                             'Content-Type': 'application/json',
                             'Authorization': `Bearer ${apiKey}`
-                        }, bodyObj, 18000);
+                        }, bodyObj, 24000);
 
                         if (r && r.ok && r.text) {
                             const j = origJsonParse(r.text);
                             const txt = stripReasoningTags(j?.choices?.[0]?.message?.content || '');
                             if (txt) {
                                 lastAiError = '';
-                                promoteWorkingModel(cacheKey, model, models);
+                                lastUsedModelName = model;
+                                if (!/8b|instant|free$/i.test(model)) {
+                                    promoteWorkingModel(cacheKey, model, models);
+                                }
                                 return { txt };
                             }
                         } else if (r) {
                             lastAiError = `${model}: HTTP ${r.status} ${(r.text || r.error || '').slice(0, 140)}`;
-                            if (r.status === 400 && wantJson && /response_format|json/i.test(r.text || '')) {
-                                wantJson = false;
+                            if ((r.status === 429 || r.status === 503) && !retried429 && !/8b|instant/i.test(model)) {
+                                retried429 = true;
+                                await IOE.delay?.(1000);
+                                continue;
+                            }
+                            if (r.status === 400 && (wantJson || useSys) && /response_format|json|system/i.test(r.text || '')) {
+                                if (/system/i.test(r.text || '')) useSys = false;
+                                if (/response_format|json/i.test(r.text || '')) wantJson = false;
                                 continue;
                             }
                             if (r.status === 401 || r.status === 403) { authFatal = true; break; }
@@ -1759,19 +1821,22 @@
 
     async function transcribeAudioWithGroq(apiKey, audioBase64) {
         if (!audioBase64 || !IOE.net?.requestExternal) return '';
-        try {
-            const r = await IOE.net.requestExternal('https://api.groq.com/openai/v1/audio/transcriptions', {
-                method: 'POST',
-                headers: { 'Authorization': `Bearer ${apiKey}` },
-                multipartAudioBase64: audioBase64,
-                whisperModel: 'whisper-large-v3-turbo',
-                timeoutMs: 16000
-            });
-            if (r?.ok && r.text) {
-                const j = origJsonParse(r.text);
-                return String(j?.text || '').trim();
-            }
-        } catch (e) {}
+        for (const wModel of ['whisper-large-v3', 'whisper-large-v3-turbo']) {
+            try {
+                const r = await IOE.net.requestExternal('https://api.groq.com/openai/v1/audio/transcriptions', {
+                    method: 'POST',
+                    headers: { 'Authorization': `Bearer ${apiKey}` },
+                    multipartAudioBase64: audioBase64,
+                    whisperModel: wModel,
+                    timeoutMs: 18000
+                });
+                if (r?.ok && r.text) {
+                    const j = origJsonParse(r.text);
+                    const tr = String(j?.text || '').trim();
+                    if (tr) return tr;
+                }
+            } catch (e) {}
+        }
         return '';
     }
 
@@ -1786,14 +1851,15 @@
             const hasImgs = Array.isArray(imageDataUrls) && imageDataUrls.length > 0;
             const groqModels = hasImgs
                 ? ['meta-llama/llama-4-maverick-17b-128e-instruct', 'meta-llama/llama-4-scout-17b-16e-instruct', 'llama-3.3-70b-versatile']
-                : ['llama-3.3-70b-versatile', 'meta-llama/llama-4-maverick-17b-128e-instruct', 'qwen/qwen3-32b', 'llama-3.1-8b-instant'];
+                : ['openai/gpt-oss-120b', 'llama-3.3-70b-versatile', 'qwen/qwen3-32b', 'meta-llama/llama-4-maverick-17b-128e-instruct', 'llama-3.1-8b-instant'];
             return await callOpenAiCompat('https://api.groq.com/openai/v1/chat/completions', apiKey, groqModels, prompt, true, 'groq', imageDataUrls);
         }
         return await callOpenAiCompat('https://openrouter.ai/api/v1/chat/completions', apiKey, [
-            'openrouter/free',
-            'google/gemma-3-27b-it:free',
+            'deepseek/deepseek-r1:free',
+            'qwen/qwen3-235b-a22b:free',
             'meta-llama/llama-3.3-70b-instruct:free',
-            'qwen/qwen3-32b:free'
+            'google/gemma-3-27b-it:free',
+            'openrouter/free'
         ], prompt, true, 'openrouter', imageDataUrls);
     }
 
@@ -1997,6 +2063,9 @@
                 extracted = stripReasoningTags(raw).replace(/```json|```/gi, '').replace(/^[\s"'{}]+|[\s"'{}]+$/g, '').trim();
             }
 
+            const shouldDoubleCheck = (IOE.featureConfigs?.questionMode !== 'turbo') &&
+                ((typeof location !== 'undefined' && /^https?:$/i.test(location.protocol || '')) || IOE.state?._enableVerifyForTest === true);
+
             if (taskHint === 'multiblank' && blankLens.length > 0) {
                 let rawArr = Array.isArray(aiBlanks) && aiBlanks.length === blankLens.length
                     ? aiBlanks
@@ -2022,20 +2091,54 @@
                         if (rp?.reason) aiReason = rp.reason;
                     }
                 }
+                // Safe 2-pass semantic verification when all char lengths already match (only accept if lengths stay 100% valid!)
+                if (shouldDoubleCheck && badIndices.length === 0) {
+                    const vPrompt = `${prompt}\n\nVERIFICATION CHECK: Draft blanks are ${JSON.stringify(aligned)} (reason: "${aiReason.slice(0, 180)}").\nRe-verify grammar, tense, rewrite equivalence, spelling, AND exact character length of every blank. Confirm ONLY if 100% correct; otherwise return corrected JSON preserving exact character lengths.`;
+                    const vRaw = await callAiRaw(vPrompt, inlineParts, imageDataUrls);
+                    const vp = vRaw ? extractJsonPayload(vRaw) : null;
+                    if (vp) {
+                        const vArr = Array.isArray(vp.blanks) && vp.blanks.length === blankLens.length
+                            ? vp.blanks
+                            : splitMultiBlankString(vp.answer || '', blankLens.length);
+                        const vAligned = alignMultiBlanks(qText, vArr, blankLens, Array.isArray(vp.fullWords) ? vp.fullWords : []);
+                        const vBad = blankLens.map((len, i) => (len > 0 && String(vAligned[i] || '').length !== len) ? i : -1).filter(i => i >= 0);
+                        if (vBad.length === 0 && vAligned.length === blankLens.length) {
+                            aligned = vAligned;
+                            if (typeof vp.reason === 'string' && vp.reason.trim()) aiReason = vp.reason.trim();
+                        }
+                    }
+                }
                 return { answer: aligned.join('|'), blanks: aligned, reason: aiReason };
             }
 
             if (taskHint === 'reorder') {
                 // Validate full permutation order array if provided
+                let finalOrder = null;
+                let finalSent = extracted;
                 if (Array.isArray(aiOrder) && aiOrder.length === cleanOpts.length) {
                     const uniq = new Set(aiOrder.map(Number));
-                    const validPerm = uniq.size === cleanOpts.length && [...uniq].every(n => Number.isInteger(n) && n >= 0 && n < cleanOpts.length);
-                    if (validPerm) {
-                        const orderedSentence = aiOrder.map(i => cleanOpts[Number(i)]).join(' ').replace(/\s+([.,!?;:])/g, '$1');
-                        return { answer: orderedSentence, order: aiOrder.map(Number), reason: aiReason };
+                    if (uniq.size === cleanOpts.length && [...uniq].every(n => Number.isInteger(n) && n >= 0 && n < cleanOpts.length)) {
+                        finalOrder = aiOrder.map(Number);
+                        finalSent = finalOrder.map(i => cleanOpts[i]).join(' ').replace(/\s+([.,!?;:])/g, '$1');
                     }
                 }
-                return { answer: extracted, order: null, reason: aiReason };
+                if (shouldDoubleCheck && finalSent) {
+                    const vPrompt = `${prompt}\n\nVERIFICATION CHECK: Draft reordered sentence is: "${finalSent}" (order=${JSON.stringify(finalOrder)}).\nIndependently check English grammar, word order, auxiliaries, prepositions, capitalization, and punctuation. Confirm ONLY if 100% natural and exact; otherwise return the corrected JSON.`;
+                    const vRaw = await callAiRaw(vPrompt, inlineParts, imageDataUrls);
+                    const vp = vRaw ? extractJsonPayload(vRaw) : null;
+                    if (vp && Array.isArray(vp.order) && vp.order.length === cleanOpts.length) {
+                        const uniq = new Set(vp.order.map(Number));
+                        if (uniq.size === cleanOpts.length && [...uniq].every(n => Number.isInteger(n) && n >= 0 && n < cleanOpts.length)) {
+                            finalOrder = vp.order.map(Number);
+                            finalSent = finalOrder.map(i => cleanOpts[i]).join(' ').replace(/\s+([.,!?;:])/g, '$1');
+                            if (vp.reason) aiReason = vp.reason;
+                        }
+                    } else if (vp?.answer && typeof vp.answer === 'string' && !finalOrder) {
+                        finalSent = vp.answer.trim();
+                        if (vp.reason) aiReason = vp.reason;
+                    }
+                }
+                return { answer: finalSent, order: finalOrder, reason: aiReason };
             }
 
             if (taskHint === 'pairs') {
@@ -2063,14 +2166,52 @@
                         const rFixed = extractMissingLetters(qText, rAns, mediaOpts.maxInput, rFw);
                         if (rFixed.length === mediaOpts.maxInput) {
                             fixedBlank = rFixed;
+                            if (rFw) aiFullWord = rFw;
                             if (rp?.reason) aiReason = rp.reason;
+                        }
+                    }
+                } else if (shouldDoubleCheck && fixedBlank.length === mediaOpts.maxInput) {
+                    const vPrompt = `${prompt}\n\nVERIFICATION CHECK: Draft missing letter(s) = "${fixedBlank}" (fullWord="${aiFullWord}", reason="${aiReason.slice(0, 180)}").\nIndependently check spelling, plural/singular, tense, audio/image clue, and exact ${mediaOpts.maxInput}-character length. Confirm ONLY if 100% certain; otherwise return corrected JSON.`;
+                    const vRaw = await callAiRaw(vPrompt, inlineParts, imageDataUrls);
+                    const vp = vRaw ? extractJsonPayload(vRaw) : null;
+                    if (vp) {
+                        const vAns = String(vp.answer || '').trim();
+                        const vFw = String(vp.fullWord || '').trim();
+                        const vFixed = extractMissingLetters(qText, vAns, mediaOpts.maxInput, vFw);
+                        if (vFixed.length === mediaOpts.maxInput) {
+                            fixedBlank = vFixed;
+                            if (typeof vp.reason === 'string' && vp.reason.trim()) aiReason = vp.reason.trim();
                         }
                     }
                 }
                 return { answer: fixedBlank, reason: aiReason };
             }
 
-            const finalAns = resolveOptionAnswer(extracted, cleanOpts, aiIndex);
+            const syncOptIndex = (ansStr, fallbackIdx) => {
+                const normA = String(ansStr || '').replace(/\[([^\]]+)\]/g, '$1').trim().toLowerCase();
+                const found = cleanOpts.findIndex(o => o.replace(/\[([^\]]+)\]/g, '$1').trim().toLowerCase() === normA);
+                return found >= 0 ? found : fallbackIdx;
+            };
+            let finalAns = resolveOptionAnswer(extracted, cleanOpts, aiIndex);
+            aiIndex = syncOptIndex(finalAns, aiIndex);
+            // Independent 2-pass self-verification on live MC/TrueFalse/Pronunciation/Stress/Error-ID questions
+            if (shouldDoubleCheck && cleanOpts.length >= 2 && finalAns) {
+                const vPrompt = `${prompt}\n\nINDEPENDENT VERIFICATION: A candidate answer is index=${aiIndex}, answer="${finalAns}" (reasoning: "${aiReason.slice(0, 180)}").\nRe-solve this question completely from scratch! Check for traps: IPA pronunciation, primary stress, NOT/EXCEPT/OPPOSITE vs CLOSEST, tense/agreement, audio/image details. If the candidate answer has ANY flaw, output the corrected JSON; if 100% verified, confirm it in JSON.`;
+                const vRaw = await callAiRaw(vPrompt, inlineParts, imageDataUrls);
+                const vp = vRaw ? extractJsonPayload(vRaw) : null;
+                if (vp) {
+                    const hasVIdx = (typeof vp.index === 'number' && Number.isInteger(vp.index) && vp.index >= 0 && vp.index < cleanOpts.length);
+                    const vRawAns = Array.isArray(vp.answer) ? JSON.stringify(vp.answer) : String(vp.answer || '').trim();
+                    if (vRawAns || hasVIdx) {
+                        const vResolved = resolveOptionAnswer(vRawAns || (hasVIdx ? cleanOpts[vp.index] : finalAns), cleanOpts, hasVIdx ? vp.index : null);
+                        if (vResolved) {
+                            finalAns = vResolved;
+                            aiIndex = syncOptIndex(finalAns, hasVIdx ? vp.index : aiIndex);
+                        }
+                        if (typeof vp.reason === 'string' && vp.reason.trim()) aiReason = vp.reason.trim();
+                    }
+                }
+            }
             return { answer: finalAns, index: aiIndex, reason: aiReason };
         } catch (err) {
             lastAiError = err?.message || String(err);
@@ -2204,6 +2345,30 @@
             if (missingRows.length > 0 && missingRows.length < rows.length) {
                 const retryPass = await queryRows(missingRows);
                 Object.assign(firstPass, retryPass);
+            }
+            const shouldVerifyCloze = (IOE.featureConfigs?.questionMode !== 'turbo') &&
+                ((typeof location !== 'undefined' && /^https?:$/i.test(location.protocol || '')) || IOE.state?._enableVerifyForTest === true);
+            if (shouldVerifyCloze && Object.keys(firstPass).length > 0) {
+                const rowsFmt = rows.map(r => {
+                    const k = String(r.index || r.rowNumber);
+                    const cleanedRow = cleanOptionList(r.options || []);
+                    const optsStr = cleanedRow.length ? cleanedRow.map((o, idx) => `${String.fromCharCode(65 + idx)}. ${o}`).join(' | ') : '(free text)';
+                    return `Blank (${k}) [draft="${firstPass[k] || ''}"]: ${optsStr}`;
+                }).join('\n');
+                const vPrompt = `You are reviewing a completed Vietnamese IOE Cloze Test for 100% accuracy.\nPassage:\n${passageText}\n\nDraft answers and choices:\n${rowsFmt}\n\nCarefully audit EVERY blank in full passage context for tense, subject-verb agreement, preposition/collocation, part of speech, and logical meaning. Fix any flawed blank; keep correct ones unchanged. Choose verbatim from listed choices.\nReturn ONLY raw JSON matching {"reason":"audit summary","answers":{"1":"word1","2":"word2"}}.`;
+                try {
+                    const vRaw = await callAiRaw(vPrompt);
+                    const vp = vRaw ? extractJsonPayload(vRaw) : null;
+                    const ansMap = (vp?.answers && typeof vp.answers === 'object' && !Array.isArray(vp.answers)) ? vp.answers : vp;
+                    if (ansMap && typeof ansMap === 'object') {
+                        for (const [k, v] of Object.entries(ansMap)) {
+                            if (!/^\d+$/.test(String(k).trim())) continue;
+                            const r = rows.find(row => String(row.index || row.rowNumber) === String(k).trim());
+                            const matched = matchClozeOption(v, r?.options || []);
+                            if (isValidClozeWord(matched)) firstPass[String(k).trim()] = matched;
+                        }
+                    }
+                } catch (e) {}
             }
         }
         return Object.keys(firstPass).length > 0 ? firstPass : null;
@@ -2471,9 +2636,10 @@
                 order: aiObj.order || null,
                 pairs: aiObj.pairs || null,
                 index: typeof aiObj.index === 'number' ? aiObj.index : null,
-                tier: 'Tier 2 (AI)',
+                tier: lastUsedModelName ? `Tier 2 (${lastUsedModelName})` : 'Tier 2 (AI)',
                 thinking
             };
+            IOE.appendLog?.(`[AI ${lastUsedModelName || 'model'}] "${String(qText).slice(0, 48)}" -> "${aiAns}"`);
             IOE.state.solvedMeta.set(qId || normKey(qText), meta);
             IOE.events.emit('questionSolved', meta);
             return meta;
@@ -2539,15 +2705,28 @@
         return false;
     }
 
+    function isPlaceholderAns(s) {
+        const t = String(s || '').trim();
+        if (!t) return true;
+        if (/^[_\*.\s|-]+$/.test(t)) return true;
+        if (/^(null|undefined|nan)$/i.test(t)) return true;
+        if (/\[object\s+/i.test(t) || t.includes('translate.')) return true;
+        return false;
+    }
+
     function storeQuestionAnswer(qObj, fallbackId, insideOptionsArray = false) {
         if (!qObj || typeof qObj !== 'object' || isLikelyDistractorOption(qObj) || isInternalOrLlmPayload(qObj)) return false;
+        // Never treat submitted player answer records ({ questId, point, ans }) as ground-truth keys!
+        if (qObj.questId !== undefined && typeof qObj.ans === 'string' && qObj.tans === undefined && qObj.Tans === undefined && !qObj.isTrue && !qObj.IsTrue) {
+            return false;
+        }
         let hit = false;
         const id = qObj.questionId ?? qObj.QuestionId ?? qObj.id ?? qObj.Id ?? qObj.questId ?? fallbackId;
         const contentRaw = qObj.content ?? qObj.Content ?? qObj.questionContent?.content ?? qObj.QuestionText ?? qObj.question ?? qObj.title ?? '';
         const contentClean = typeof contentRaw === 'string' ? contentRaw.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() : '';
 
         let rawAns = qObj.tans ?? qObj.Tans ?? qObj.trueAns ?? qObj.TrueAns ?? qObj.trueAnswer ?? qObj.TrueAnswer ?? qObj.correctAnswer ?? qObj.CorrectAnswer ?? qObj.DapAn ?? qObj.RightAnswer;
-        const hasExplicitTruthFlag = (qObj.isTrue === true || qObj.IsTrue === true || qObj.true === 1 || qObj.True === 1 || qObj.isCorrect === true || qObj.IsCorrect === true || qObj.isRight === true || Number(qObj.point ?? qObj.Point ?? 0) > 0);
+        const hasExplicitTruthFlag = (qObj.isTrue === true || qObj.IsTrue === true || qObj.true === 1 || qObj.True === 1 || qObj.isCorrect === true || qObj.IsCorrect === true || qObj.isRight === true);
         if ((rawAns === undefined || rawAns === null || rawAns === '') && !insideOptionsArray &&
             (hasExplicitTruthFlag || contentClean.length >= 6) &&
             (typeof qObj.answer === 'string' || typeof qObj.Answer === 'string' || Array.isArray(qObj.answer))) {
@@ -2562,18 +2741,18 @@
                 const byId = optArr.find(o => o && typeof o === 'object' && Number(o.id ?? o.Id ?? o.position ?? o.Order) === nIdx);
                 const chosen = byId || optArr[nIdx] || optArr[nIdx - 1];
                 const txt = extractAnswerString(chosen);
-                if (txt && txt.trim() !== '______') strAns = txt.trim();
+                if (!isPlaceholderAns(txt)) strAns = txt.trim();
             }
-            if (!strAns || strAns.trim() === '______') {
-                const trueOpt = optArr.find(o => o && typeof o === 'object' && (o.isTrue === true || o.IsTrue === true || o.true === 1 || o.True === 1 || o.isCorrect === true || o.IsCorrect === true || o.isRight === true || Number(o.point ?? o.Point ?? 0) > 0));
+            if (isPlaceholderAns(strAns)) {
+                const trueOpt = optArr.find(o => o && typeof o === 'object' && (o.isTrue === true || o.IsTrue === true || o.true === 1 || o.True === 1 || o.isCorrect === true || o.IsCorrect === true || o.isRight === true));
                 const txt = extractAnswerString(trueOpt);
-                if (txt && txt.trim() !== '______') strAns = txt.trim();
+                if (!isPlaceholderAns(txt)) strAns = txt.trim();
             }
         }
 
         if (strAns) {
             const ansClean = strAns.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-            if (ansClean && ansClean !== '______' && ansClean !== '...' && !ansClean.includes('translate.')) {
+            if (!isPlaceholderAns(ansClean)) {
                 if (id !== undefined && id !== null && String(id) !== '') {
                     IOE.state.correctAnswers.set(String(id), ansClean);
                     hit = true;
@@ -2622,16 +2801,17 @@
 
             if (storeQuestionAnswer(obj, undefined, false)) foundCount++;
 
-            // Explicit Cloze-style answear/ans arrays with positions
+            // Explicit Cloze-style answear/ans arrays with positions (skip submitted player records with questId/examKey!)
             for (const key of ['answear', 'ans', 'Ans']) {
                 const arr = obj[key];
                 if (Array.isArray(arr) && arr.length > 0) {
                     arr.forEach((a, idx) => {
                         if (a && typeof a === 'object') {
                             if (storeQuestionAnswer(a, idx + 1, true)) foundCount++;
+                            if (a.questId !== undefined && !a.tans && !a.Tans && !a.isTrue && !a.IsTrue) return;
                             const pos = String(a.position || a.Order || (idx + 1));
-                            const val = a.tans || a.Tans || (a.isTrue || a.IsTrue || a.isCorrect || Number(a.point || 0) > 0 ? (a.content || a.ans) : null);
-                            if (val && isValidClozeWord(String(val)) && parseInt(pos, 10) <= 15) {
+                            const val = a.tans || a.Tans || (a.isTrue || a.IsTrue || a.isCorrect ? (a.content || a.ans) : null);
+                            if (val && isValidClozeWord(String(val)) && !isPlaceholderAns(val) && parseInt(pos, 10) <= 15) {
                                 IOE.state.clozeAnswers[pos] = String(val).trim();
                                 foundCount++;
                             }
@@ -3814,21 +3994,24 @@
                 IOE.state.questStartedAt = Date.now();
             }
 
+            const isAudioUrlStr = (s) => /\.(mp3|wav|ogg|m4a)(\?|$)/i.test(String(s || '').trim());
+            const isImgUrlStr = (s) => /\.(png|jpe?g|gif|webp)(\?|$)/i.test(String(s || '').trim());
+            const qModelHasAudio = !!(descPart?.hasAudio || contPart?.hasAudio || isAudioUrlStr(descPart?.content) || isAudioUrlStr(contPart?.content) || qModel?.sound || qModel?.audioUrl);
+            const qModelHasImage = !!(descPart?.hasImage || contPart?.hasImage || isImgUrlStr(descPart?.content) || isImgUrlStr(contPart?.content) || qModel?.imageUrl);
             let audioUrl = String(
-                textComp?.remoteSound ||
-                gamePlayComp?.remoteSound ||
-                (descPart?.hasAudio && descPart.content) ||
-                (contPart?.hasAudio && contPart.content) ||
-                qModel?.sound || qModel?.audioUrl || ''
+                ((descPart?.hasAudio || isAudioUrlStr(descPart?.content)) && descPart.content) ||
+                ((contPart?.hasAudio || isAudioUrlStr(contPart?.content)) && contPart.content) ||
+                qModel?.sound || qModel?.audioUrl ||
+                ((!qModel || qModelHasAudio) ? (textComp?.remoteSound || gamePlayComp?.remoteSound || '') : '')
             ).replace(/\.MP3$/i, '.mp3').trim();
             if (!audioUrl && /(listen|nghe|audio|sound|recording)/i.test(qPrompt) && IOE.state.lastMediaAudioUrl && (Date.now() - (IOE.state.lastMediaAudioAt || 0) < 25000)) {
                 audioUrl = IOE.state.lastMediaAudioUrl;
             }
             const imageUrl = String(
-                textComp?.imageUrl ||
-                (descPart?.hasImage && descPart.content) ||
-                (contPart?.hasImage && contPart.content) ||
-                qModel?.imageUrl || ''
+                ((descPart?.hasImage || isImgUrlStr(descPart?.content)) && descPart.content) ||
+                ((contPart?.hasImage || isImgUrlStr(contPart?.content)) && contPart.content) ||
+                qModel?.imageUrl ||
+                ((!qModel || qModelHasImage) ? (textComp?.imageUrl || '') : '')
             ).trim();
 
             ddvRef = dienDoanVanComp;
@@ -5174,16 +5357,19 @@
                 let optionImageUrls = [];
                 if (textComp?.buttons?.length) {
                     const activeBtns = textComp.buttons.filter(b => b?.node && canTraverseNode(b.node) && b.btnIdx !== 6);
-                    const isTfButtons = activeBtns.filter(b => (b.btnIdx === 0 || b.btnIdx === 1) && !(b.btnTxt || b.btnContent || getNodeText(b.node))).length === 2;
+                    const isTfButtons = qModel?.questionType === 1 || (activeBtns.length === 2 && activeBtns.every(b => b.btnIdx === 0 || b.btnIdx === 1));
                     const compBtns = activeBtns
                         .map((b, idx) => {
+                            if (isTfButtons && (b.btnIdx === 0 || b.btnIdx === 1)) {
+                                const tfTxt = b.btnIdx === 1 ? 'True' : 'False';
+                                return { node: b.node, text: tfTxt, rawText: tfTxt, btnComp: b, name: b.node.name || '' };
+                            }
                             const modelAns = qModel?.answearArr?.[idx];
                             const rawOpt = String(
-                                (!isTfButtons && modelAns && !modelAns.hasImage && modelAns.content) ||
+                                (modelAns && !modelAns.hasImage && modelAns.content) ||
                                 b.btnTxt || b.btnContent || getNodeRawText(b.node) || ''
                             ).trim();
                             let txt = rawOpt.replace(/<[^>]+>/g, '').trim();
-                            if (!txt && isTfButtons) txt = b.btnIdx === 1 ? 'True' : (b.btnIdx === 0 ? 'False' : '');
                             const imgUrl = String(b.btnUrl || (modelAns?.hasImage ? modelAns.content : '') || '').trim();
                             if (imgUrl) {
                                 optionImageUrls[idx] = imgUrl;
@@ -5218,23 +5404,24 @@
                     (contPart && !contPart.hasAudio && !contPart.hasImage && !isUrlStr(contPart.content)) ? fmtEmph(contPart.content) : ''
                 ].filter(Boolean).join('\n').trim();
 
+                const qModelHasAudio = !!(descPart?.hasAudio || contPart?.hasAudio || isAudioUrlStr(descPart?.content) || isAudioUrlStr(contPart?.content) || qModel?.sound || qModel?.audioUrl);
+                const qModelHasImage = !!(descPart?.hasImage || contPart?.hasImage || isImgUrlStr(descPart?.content) || isImgUrlStr(contPart?.content) || qModel?.imageUrl);
                 let audioUrl = String(
-                    textComp?.remoteSound ||
-                    gamePlayComp?.remoteSound ||
                     ((descPart?.hasAudio || isAudioUrlStr(descPart?.content)) && descPart.content) ||
                     ((contPart?.hasAudio || isAudioUrlStr(contPart?.content)) && contPart.content) ||
                     qModel?.sound ||
                     qModel?.audioUrl ||
-                    ''
+                    ((!qModel || qModelHasAudio) ? (textComp?.remoteSound || gamePlayComp?.remoteSound || '') : '')
                 ).replace(/\.MP3$/i, '.mp3').trim();
                 const imageUrl = String(
-                    textComp?.imageUrl ||
                     ((descPart?.hasImage || isImgUrlStr(descPart?.content)) && descPart.content) ||
                     ((contPart?.hasImage || isImgUrlStr(contPart?.content)) && contPart.content) ||
-                    qModel?.imageUrl || ''
+                    qModel?.imageUrl ||
+                    ((!qModel || qModelHasImage) ? (textComp?.imageUrl || '') : '')
                 ).trim();
 
-                const longPassages = stemTexts.filter(t => t.length >= 60 && (!modelText || !modelText.includes(t)));
+                const modelPlain = modelText.replace(/\[([^\]]+)\]/g, '$1');
+                const longPassages = stemTexts.filter(t => t.length >= 60 && (!modelPlain || !modelPlain.includes(t)));
                 const spriteClues = (!qModel && !imageUrl && optionImageUrls.length === 0) ? extractSceneSpriteClues(cocosScene) : [];
                 let qPrompt = modelText
                     ? (longPassages.length ? `[Passage]: ${longPassages.join(' ')}\nQuestion: ${modelText}` : modelText)

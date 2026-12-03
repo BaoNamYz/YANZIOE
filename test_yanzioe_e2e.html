@@ -696,10 +696,11 @@
                     if (u.includes('/audio/transcriptions')) {
                         return { ok: true, status: 200, text: async () => JSON.stringify({ text: 'The Trung Sisters ruled our country for three years.' }) };
                     }
-                    const pMsg = JSON.parse(opts?.body || '{}')?.messages?.[0]?.content || '';
+                    const reqMsgs31 = JSON.parse(opts?.body || '{}')?.messages || [];
+                    const pMsg = reqMsgs31.find(m => m.role === 'user')?.content || '';
                     promptHadAudioUrl = /trung_sisters\.mp3/i.test(pMsg);
                     promptHadTranscript = pMsg.includes('The Trung Sisters ruled our country for three years.');
-                    promptHadTfRule = pMsg.includes('strictly "True" or "False"');
+                    promptHadTfRule = pMsg.includes('strictly "True" or "False"') && reqMsgs31[0]?.role === 'system';
                     return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content: '{"answer":"True"}' } }] }) };
                 };
                 const tfOk = await window.IOE.canvas.solveCanvasGame();
@@ -861,7 +862,7 @@
                 window.fetch = async (url, opts) => {
                     if (String(url).includes('/openai/v1/models')) return { ok: true, status: 200, text: async () => JSON.stringify({ data: [{ id: 'llama-3.3-70b-versatile' }] }) };
                     const body = JSON.parse(opts?.body || '{}');
-                    promptSent34 = body?.messages?.[0]?.content || '';
+                    promptSent34 = body?.messages?.find?.(m => m.role === 'user')?.content || '';
                     return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content: '{"answer":"True"}' } }] }) };
                 };
                 const appleOk34 = await window.IOE.canvas.solveCanvasGame();
@@ -1343,7 +1344,7 @@
                         return { ok: true, status: 200, headers: { get: () => 'image/png' }, arrayBuffer: async () => new Uint8Array([137, 80, 78, 71]).buffer };
                     }
                     const b = JSON.parse(opts?.body || '{}');
-                    const content = b?.messages?.[0]?.content;
+                    const content = b?.messages?.find?.(m => m.role === 'user')?.content;
                     groqSentImageUrl47 = Array.isArray(content) && content.some(p => p.type === 'image_url' && String(p.image_url?.url || '').startsWith('data:image/png;base64,'));
                     return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content: '<think>Look at image: it is a bicycle.</think>{"reason":"image shows bicycle","answer":"bicycle"}' } }] }) };
                 };
@@ -1737,25 +1738,27 @@
                 log('58. preserveEmphasisText avoids bracketing default color wrappers while preserving <u> and inline highlights',
                     e58a === 'go' && e58b === '[ch]emistry' && e58c === 'w[or]d' && m58?.text === 'chemistry');
 
-                // Test 59: Inline blank length annotations, MIME normalization (octet-stream -> audio/mpeg) & Gemini thinkingBudget=1024 + temp=0
+                // Test 59: Inline blank length annotations, MIME normalization (octet-stream -> audio/mpeg) & Gemini thinkingBudget=2048 + systemInstruction + temp=0
                 const ann59 = window.IOE.question.annotateBlanksWithLengths("It's 5 years since I ____ ______ to him.", [4, 6]);
                 const mime59a = window.IOE.question.inferMimeFromUrl('https://cdn.ioe.vn/a.MP3', 'application/octet-stream');
                 const mime59b = window.IOE.question.inferMimeFromUrl('https://cdn.ioe.vn/p.png', 'binary/octet-stream');
                 const prevKey59 = window.IOE.featureConfigs.apiKey;
                 const prevFetch59 = window.fetch;
-                let genCfg59 = null;
+                let reqBody59 = null;
                 window.IOE.featureConfigs.apiKey = 'AIzaSyTestThink59';
                 window.fetch = async (url, opts) => {
-                    genCfg59 = JSON.parse(opts?.body || '{}').generationConfig;
+                    reqBody59 = JSON.parse(opts?.body || '{}');
                     return { ok: true, status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ thought: true, text: 'analyzing stress' }, { text: JSON.stringify({ reason: 'A:1, B:2, C:1, D:1', index: 1, answer: 'police' }) }] } }] }) };
                 };
                 const r59 = await window.IOE.question.solveQuestion('q_59', 'Choose the word with a different stress pattern:', ['table', 'police', 'doctor', 'teacher']);
                 window.fetch = prevFetch59;
                 window.IOE.featureConfigs.apiKey = prevKey59;
-                log('59. Annotates blank char lengths inline, fixes octet-stream MIME & enables Gemini thinkingBudget=1024 + temp=0',
+                log('59. Annotates blank char lengths inline, fixes octet-stream MIME & enables Gemini thinkingBudget=2048 + systemInstruction + temp=0',
                     ann59.includes('____(4 chars)') && ann59.includes('______(6 chars)') &&
                     mime59a === 'audio/mpeg' && mime59b === 'image/png' &&
-                    genCfg59?.temperature === 0 && genCfg59?.thinkingConfig?.thinkingBudget === 1024 && r59?.answer === 'police');
+                    reqBody59?.generationConfig?.temperature === 0 &&
+                    reqBody59?.generationConfig?.thinkingConfig?.thinkingBudget === 2048 &&
+                    !!reqBody59?.systemInstruction?.parts?.[0]?.text && r59?.answer === 'police');
 
                 // Test 60: AI key bypasses blind LETTER_BANK guess ("w_iter" -> "writer", not "waiter") & Cloze "good (2) ___ your health" != "at"
                 window.IOE.state.correctAnswers.clear();
@@ -1777,8 +1780,115 @@
                 log('60. Defers partial-word blanks & Cloze prepositions to AI with context ("w_iter"->"r", "good ___ health"->"for")',
                     r60a?.answer === 'r' && r60b?.['1'] === 'for');
 
+                // Test 61: True/False btnIdx inversion guard (answearArr=['True','False'] vs buttons=[btnIdx:0, btnIdx:1]) + stale gamePlayComp.remoteSound non-leakage
+                window.IOE.state.correctAnswers.clear();
+                window.IOE.state.lastAnsweredQuestKey = '';
+                window.IOE.state.lastAnsweredAt = 0;
+                let clickedBtnIdx61 = -1;
+                let leakedAudioFetched61 = false;
+                const mkTfBtn61 = (btnIdx, nm) => {
+                    const node = { name: nm, active: true, activeInHierarchy: true, visible: true, opacity: 255, children: [] };
+                    const comp = { btnIdx, node };
+                    node._components = [comp];
+                    return comp;
+                };
+                const bFalse61 = mkTfBtn61(0, 'btnFalse61');
+                const bTrue61 = mkTfBtn61(1, 'btnTrue61');
+                const textComp61 = {
+                    canClick: true,
+                    buttons: [bFalse61, bTrue61],
+                    questionModel: {
+                        questionId: 'q_tf_inv_61',
+                        questionType: 1,
+                        questionDescription: { hasAudio: false, hasImage: false, content: 'Hanoi is the capital of Vietnam.' },
+                        questionContent: { hasAudio: false, hasImage: false, content: 'Decide True or False.', maxInput: 0 },
+                        answearArr: [{ content: 'True', hasImage: false }, { content: 'False', hasImage: false }]
+                    },
+                    onButtonClick(ev) {
+                        const hit = this.buttons.find(b => b.node === ev.currentTarget || b.node === ev.target);
+                        clickedBtnIdx61 = hit ? hit.btnIdx : -99;
+                        this.canClick = false;
+                    }
+                };
+                const gpComp61 = { isEndGame: false, remoteSound: 'https://cdn.ioe.vn/audio/stale_q0.mp3', quest: {} };
+                window.cc = {
+                    winSize: { width: 1015, height: 955 },
+                    director: { getRunningScene: () => ({ active: true, activeInHierarchy: true, _components: [gpComp61, textComp61], children: [bFalse61.node, bTrue61.node] }) }
+                };
+                const prevKey61 = window.IOE.featureConfigs.apiKey;
+                const prevFetch61 = window.fetch;
+                window.IOE.featureConfigs.apiKey = 'AIzaSyTestTf61';
+                window.fetch = async (url) => {
+                    if (String(url).includes('stale_q0')) { leakedAudioFetched61 = true; return { ok: false, status: 404 }; }
+                    return { ok: true, status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ reason: 'Hanoi is capital', answer: 'True' }) }] } }] }) };
+                };
+                const ok61 = await window.IOE.canvas.solveCanvasGame(true);
+                window.fetch = prevFetch61;
+                window.IOE.featureConfigs.apiKey = prevKey61;
+                delete window.cc;
+                log('61. True/False hard-maps btnIdx 1->True & 0->False regardless of answearArr order, and never leaks stale gamePlayComp.remoteSound',
+                    ok61 === true && clickedBtnIdx61 === 1 && leakedAudioFetched61 === false);
+
+                // Test 62: Tier 0 anti-pollution rejects placeholder tans ("____", "****") & submitted player ClientData.ans records
+                window.IOE.state.correctAnswers.clear();
+                window.IOE.state.clozeAnswers = {};
+                window.IOE.question.parsePacket({
+                    question: [
+                        { id: 'q62_blank', content: 'Fill blank', tans: '____' },
+                        { id: 'q62_star', content: 'Fill star', tans: ['****'] }
+                    ],
+                    ans: [
+                        { questId: 'q62_sub', point: 10, ans: 'WRONG_SUBMIT' },
+                        { questId: 'q62_sub2', Point: 10, ans: 'ANOTHER_WRONG', position: 1 }
+                    ]
+                });
+                log('62. Tier 0 rejects placeholder answers ("____", "****") and submitted ClientData.ans player records',
+                    !window.IOE.state.correctAnswers.has('q62_blank') &&
+                    !window.IOE.state.correctAnswers.has('q62_star') &&
+                    !window.IOE.state.correctAnswers.has('q62_sub') &&
+                    !window.IOE.state.clozeAnswers['1']);
+
+                // Test 63: Multi-run partial word alignMultiBlanks ("d_ct_r" -> ["o", "o"], "t_m_rrow" -> ["o", "o"])
+                const mb63a = window.IOE.question.alignMultiBlanks('My father is a d_ct_r.', ['doctor', 'doctor'], [1, 1], ['doctor', 'doctor']);
+                const mb63b = window.IOE.question.alignMultiBlanks('See you t_m_rrow!', ['tomorrow', 'tomorrow'], [1, 1], ['tomorrow', 'tomorrow']);
+                log('63. alignMultiBlanks aligns multi-run partial words ("d_ct_r"->["o","o"], "t_m_rrow"->["o","o"])',
+                    JSON.stringify(mb63a) === '["o","o"]' && JSON.stringify(mb63b) === '["o","o"]');
+
+                // Test 64: 2-pass independent self-verification catches wrong 1st-pass -ed answer and syncs index + answer
+                window.IOE.state.correctAnswers.clear();
+                const prevKey64 = window.IOE.featureConfigs.apiKey;
+                const prevFetch64 = window.fetch;
+                const prevMode64 = window.IOE.featureConfigs.questionMode;
+                let calls64 = 0;
+                let sawVerifyPrompt64 = false;
+                window.IOE.featureConfigs.apiKey = 'AIzaSyTestVerify64';
+                window.IOE.featureConfigs.questionMode = 'stealth';
+                window.IOE.state._enableVerifyForTest = true;
+                window.fetch = async (url, opts) => {
+                    calls64++;
+                    const bodyTxt = opts?.body || '';
+                    if (bodyTxt.includes('INDEPENDENT VERIFICATION')) sawVerifyPrompt64 = true;
+                    const payload = calls64 === 1
+                        ? { reason: 'draft wrong pick', index: 1, answer: 'wanted' }
+                        : { reason: 'watched=/t/, wanted/needed/visited=/id/', index: 0, answer: 'watched' };
+                    return { ok: true, status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(payload) }] } }] }) };
+                };
+                const r64 = await window.IOE.question.solveQuestion(
+                    'q_verify_64',
+                    'Choose the word whose underlined part is pronounced differently:',
+                    ['watched', 'wanted', 'needed', 'visited'],
+                    '',
+                    { displayOptions: ['watch[ed]', 'want[ed]', 'need[ed]', 'visit[ed]'] }
+                );
+                window.IOE.state._enableVerifyForTest = false;
+                window.IOE.featureConfigs.questionMode = prevMode64;
+                window.fetch = prevFetch64;
+                window.IOE.featureConfigs.apiKey = prevKey64;
+                log('64. 2-pass independent self-verification overrides wrong 1st-pass -ed answer & syncs index+answer',
+                    calls64 === 2 && sawVerifyPrompt64 === true && r64?.answer === 'watched' && r64?.index === 0);
+
                 // Final summary
-                const allPassed = failCount === 0 && passCount >= 62;
+                const allPassed = failCount === 0 && passCount >= 66;
                 document.title = allPassed ? 'YANZIOE_E2E_PASSED' : 'YANZIOE_E2E_FAILED';
                 log(`\n🎉 SUMMARY: ${passCount} PASSED, ${failCount} FAILS. STATUS: ${document.title}`, allPassed);
             } catch (err) {
