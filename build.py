@@ -102,9 +102,14 @@ def make_userscript_header(ver, is_coke=False):
 // @connect      yanzbnshop.onrender.com
 // @connect      api-edu.go.vn
 // @connect      ioe.vn
+// @connect      res.ioe.vn
+// @connect      go.vn
+// @connect      goplay.vn
+// @connect      vtconline.vn
 // @connect      api.groq.com
 // @connect      generativelanguage.googleapis.com
 // @connect      openrouter.ai
+// @connect      *
 // @noframes     false
 // ==/UserScript==
 

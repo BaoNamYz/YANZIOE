@@ -284,9 +284,13 @@
                     : (isSingleSelect ? selectOpts : options);
 
                 const isLetterBoxes = inputs.length >= 2 && inputs.every(i => Number(i.maxLength) === 1);
+                const isMultiBlankInputs = inputs.length >= 2 && !isLetterBoxes && !options.length;
+                const blankLengths = isMultiBlankInputs
+                    ? inputs.map(i => (Number(i.maxLength) > 0 && Number(i.maxLength) <= 32) ? Number(i.maxLength) : 0)
+                    : [];
                 const singleMaxLen = inputs.length === 1 && Number(inputs[0].maxLength) > 0 && Number(inputs[0].maxLength) <= 24 ? Number(inputs[0].maxLength) : 0;
                 const maxInput = isLetterBoxes ? inputs.length : singleMaxLen;
-                const taskHint = isDomReorder ? 'reorder' : (inputs.length > 0 && !options.length ? 'blank' : '');
+                const taskHint = isDomReorder ? 'reorder' : (isMultiBlankInputs ? 'multiblank' : (inputs.length > 0 && !options.length ? 'blank' : ''));
 
                 const rawDomId = qEl?.dataset?.id || (qEl?.id && !/^(question|exam|quiz|root|content|title)/i.test(qEl.id) ? qEl.id : '');
                 const qKey = `${rawDomId || 'dom'}::${qText.slice(0, 72)}#${qText.slice(-48)}:${taskOpts.join('|').slice(0, 64)}`;
@@ -303,7 +307,7 @@
                         qText,
                         taskOpts,
                         taskHint,
-                        { ...media, maxInput, displayOptions: isDomReorder ? taskOpts : displayOptions }
+                        { ...media, maxInput, blankLengths, displayOptions: isDomReorder ? taskOpts : displayOptions }
                     );
                     if (meta) IOE.state.solvedMeta.set(qKey, meta);
                 }
@@ -445,9 +449,11 @@
                 IOE.toast(`✍️ Đã điền ${Math.min(chars.length, inputs.length)} ký tự: ${rawAns}`, 1000);
                 return true;
             }
-            // 3B. Multi-blank inputs when answer contains "|" or "," separated values
-            if (inputs.length >= 2 && /[|,]/.test(rawAns)) {
-                const parts = rawAns.split(/\s*[|,]\s*/).filter(Boolean);
+            // 3B. Multi-blank inputs when meta.blanks or "|" / "," separated values exist
+            if (inputs.length >= 2) {
+                const parts = (Array.isArray(meta?.blanks) && meta.blanks.length === inputs.length)
+                    ? meta.blanks.map(s => String(s ?? '').trim())
+                    : (/[|,]/.test(rawAns) ? rawAns.split(/\s*[|,]\s*/).filter(Boolean) : []);
                 if (parts.length === inputs.length) {
                     inputs.forEach((inp, idx) => setNativeInputValue(inp, parts[idx]));
                     IOE.toast(`✍️ Đã điền ${inputs.length} chỗ trống!`, 1000);

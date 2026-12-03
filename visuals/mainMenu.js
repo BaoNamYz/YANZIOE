@@ -59,6 +59,11 @@
     async function loadSavedConfigAsync() {
         try {
             if (!IOE.kv?.get) return;
+            if (typeof location !== 'undefined' && /^https?:$/i.test(location.protocol || '')) {
+                for (let i = 0; i < 16 && document.documentElement?.dataset?.ioeBridge !== '1'; i++) {
+                    await new Promise(r => (IOE.timers?.setTimeout || setTimeout)(r, 25));
+                }
+            }
             const rawCfg = await IOE.kv.get(STORAGE_KEY);
             if (rawCfg) {
                 const parsed = JSON.parse(rawCfg);
@@ -106,7 +111,11 @@
                     let wn = {}; try { wn = JSON.parse(window.name || '{}'); } catch (e) {}
                     wn.IOE_API_KEY = key; window.name = JSON.stringify(wn);
                 } catch (e) {}
-                try { document.cookie = `IOE_API_KEY=${encodeURIComponent(key)}; path=/; max-age=315360000; SameSite=Lax`; } catch (e) {}
+                try {
+                    const hostParts = (location.hostname || '').split('.');
+                    const rootDom = hostParts.length >= 2 ? `; domain=.${hostParts.slice(-2).join('.')}` : '';
+                    document.cookie = `IOE_API_KEY=${encodeURIComponent(key)}; path=/${rootDom}; max-age=315360000; SameSite=Lax`;
+                } catch (e) {}
                 if (typeof GM_setValue === 'function') { try { GM_setValue('IOE_API_KEY', key); } catch (e) {} }
             }
             broadcastToFrames({ type: 'YANZIOE_CMD', action: 'SYNC_CFG', features: { ...IOE.features }, featureConfigs: { ...IOE.featureConfigs } });
@@ -115,6 +124,9 @@
 
     loadSavedConfig();
     loadSavedConfigAsync();
+    IOE.onBodyReady(() => {
+        if (!(IOE.featureConfigs.apiKey || '').trim()) loadSavedConfigAsync();
+    });
 
     if (!win.__YANZIOE_FRAME_RELAY__) {
         win.__YANZIOE_FRAME_RELAY__ = true;
@@ -629,6 +641,7 @@
     }
 
     IOE.events.on('licenseVerified', () => {
+        if (!(IOE.featureConfigs.apiKey || '').trim()) loadSavedConfigAsync();
         if (isTopFrame()) {
             broadcastToFrames({ type: 'YANZIOE_CMD', action: 'LICENSE_REFRESH' });
             broadcastToFrames({ type: 'YANZIOE_CMD', action: 'SYNC_CFG', features: { ...IOE.features }, featureConfigs: { ...IOE.featureConfigs } });

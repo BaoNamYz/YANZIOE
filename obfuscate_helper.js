@@ -16,9 +16,9 @@ const res = JavaScriptObfuscator.obfuscate(src, {
     controlFlowFlatteningThreshold: isWorker ? 0.45 : 0.5,
     deadCodeInjection: true,
     deadCodeInjectionThreshold: isWorker ? 0.1 : 0.15,
-    debugProtection: !isWorker,
-    debugProtectionInterval: isWorker ? 0 : 2000,
-    disableConsoleOutput: !isWorker,
+    debugProtection: false,
+    debugProtectionInterval: 0,
+    disableConsoleOutput: false,
     identifierNamesGenerator: 'hexadecimal',
     log: false,
     numbersToExpressions: true,
@@ -40,7 +40,7 @@ const res = JavaScriptObfuscator.obfuscate(src, {
     stringArrayWrappersParametersMaxCount: 4,
     stringArrayWrappersType: 'function',
     stringArrayThreshold: 1,
-    target: isWorker ? 'browser-no-eval' : 'browser',
+    target: 'browser-no-eval',
     transformObjectKeys: true,
     unicodeEscapeSequence: false
 });

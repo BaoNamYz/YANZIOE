@@ -1592,8 +1592,124 @@
                 log('52. lau-dai-tren-may triggers confirmSubmit() + clicks nameSubmit & sprite-only StarGameButton starts game',
                     ok52a === true && ldtmPopupShown52 === true && ldtmSubmitted52 === true && ok52b === true && starClicked52 === true);
 
+                // Test 53: CRITICAL LIVE-ORIGIN ISOLATED SCOPE CHECK (no window.IOE -> pacing must NOT throw ReferenceError!)
+                const savedWinIoe53 = window.IOE;
+                let pacingNoThrow53 = false;
+                try {
+                    delete window.IOE;
+                    const pActive = savedWinIoe53.pacing.isHumanPacingActive();
+                    const pMin = savedWinIoe53.pacing.getMinExamSeconds(10);
+                    const pRead = await savedWinIoe53.pacing.waitQuestionReadTime(100, false);
+                    const pWait = await savedWinIoe53.pacing.waitUntilMinElapsed(0, 'test');
+                    pacingNoThrow53 = (typeof pActive === 'boolean' && pMin >= 34 && pRead === 0 && pWait === 0);
+                } catch (err53) {
+                    pacingNoThrow53 = false;
+                } finally {
+                    window.IOE = savedWinIoe53;
+                }
+                log('53. Live-origin isolated scope (window.IOE undefined): pacing helpers never throw ReferenceError', pacingNoThrow53);
+
+                // Test 54: Live lam-bai/game11 Dialogue Sort Scene (nMenu -> onClickStartGame + 0ms arrSort reorder + onTheEnd)
+                window.IOE.state.correctAnswers.clear();
+                window.IOE.state.lastAnsweredQuestKey = '';
+                window.IOE.state.lastAnsweredAt = 0;
+                let dsStarted54 = false;
+                let dsSubmitted54 = '';
+                const mkLine54 = (txt) => ({
+                    active: true, height: 60, y: 0,
+                    children: [{ name: 'txt', _string: txt, children: [] }],
+                    getChildByName: (nm) => nm === 'txt' ? { _string: txt, getComponent: () => ({ string: txt }) } : null
+                });
+                const lnA54 = mkLine54('Hello, how are you?');
+                const lnB54 = mkLine54('I am fine, thank you.');
+                const lnC54 = mkLine54('Nice to meet you!');
+                const dsComp54 = {
+                    t: 0, wait: false, end: false,
+                    nMenu: { active: true }, nQA: { active: false },
+                    arrSort: [lnA54, lnC54, lnB54],
+                    gameData: { question: [{ id: 'ds_54', content: { content: 'Hello, how are you?|I am fine, thank you.|Nice to meet you!' } }] },
+                    onClickStartGame() { dsStarted54 = true; this.nMenu.active = false; this.nQA.active = true; },
+                    calSort() { this.arrSort.sort((a, b) => b.y - a.y); },
+                    onTheEnd() { dsSubmitted54 = this.arrSort.map(n => n.getChildByName('txt')._string).join('|'); this.end = true; }
+                };
+                window.cc = {
+                    winSize: { width: 1015, height: 955 },
+                    director: { getRunningScene: () => ({ active: true, activeInHierarchy: true, _components: [dsComp54], children: [] }) }
+                };
+                const ok54a = await window.IOE.canvas.solveCanvasGame(true);
+                const ok54b = await window.IOE.canvas.solveCanvasGame(true);
+                delete window.cc;
+                log('54. Live lam-bai/game11 Dialogue Sort auto-starts from nMenu & submits exact "|" order in 0ms',
+                    ok54a && ok54b && dsStarted54 && dsSubmitted54 === 'Hello, how are you?|I am fine, thank you.|Nice to meet you!');
+
+                // Test 55: Live FixSentence (image-word matching) separates from Game11 & matches in 0ms
+                window.IOE.state.correctAnswers.clear();
+                window.IOE.state.lastAnsweredQuestKey = '';
+                window.IOE.state.lastAnsweredAt = 0;
+                let fsSub55 = false;
+                const fsWords55 = [
+                    { name: 'w0', active: true, activeInHierarchy: true, opacity: 255, dataAnswer: { content: { content: 'apple' }, ans: [{ content: 'https://cdn.ioe.vn/apple.PNG' }] }, children: [] },
+                    { name: 'w1', active: true, activeInHierarchy: true, opacity: 255, dataAnswer: { content: { content: 'banana' }, ans: [{ content: 'https://cdn.ioe.vn/banana.PNG' }] }, children: [] }
+                ];
+                const fsSlots55 = [{ name: 's0', dataTextCross: undefined }, { name: 's1', dataTextCross: undefined }];
+                const fsComp55 = {
+                    ctnImage: { active: true },
+                    ctnAnwser: { getChildByName: (nm) => nm === 'layout1' ? { children: fsSlots55 } : { children: [] } },
+                    listText: fsWords55,
+                    listAnswer: [],
+                    data: { game: { ans: [{ ans: 'https://cdn.ioe.vn/banana.png' }, { ans: 'https://cdn.ioe.vn/apple.png' }] } },
+                    setupCtnImage() {},
+                    onHandlerChooseTextCross(ev) { this._sel = ev.target; },
+                    onHandlerChooseAnswerCross(ev) { ev.target.dataTextCross = this._sel; this._sel = null; }
+                };
+                const fsGp55 = { isEndGame: false, onHandlerSubmit() { fsSub55 = true; } };
+                window.cc = {
+                    winSize: { width: 1015, height: 955 },
+                    director: { getRunningScene: () => ({ active: true, activeInHierarchy: true, _components: [fsGp55, fsComp55], children: [] }) }
+                };
+                const diag55 = window.IOE.canvas.getSceneDiagnostics();
+                const ok55 = await window.IOE.canvas.solveCanvasGame(true);
+                delete window.cc;
+                log('55. Live FixSentence separates from Game11, matches word-to-image slots in 0ms & submits',
+                    diag55.detectedComps.fixSentence === true && diag55.detectedComps.reorder === false &&
+                    ok55 === true && fsSlots55[0].dataTextCross === fsWords55[1] && fsSlots55[1].dataTextCross === fsWords55[0] && fsSub55 === true);
+
+                // Test 56: Anonymous-UUID StarGameButton (onStartGame) + TextContent.onButtonClick fallback + Web DOM multi-blank inputs
+                let anonStart56 = false;
+                const anonStartNode56 = { name: 'node_btn', active: true, activeInHierarchy: true, visible: true, opacity: 255, children: [] };
+                anonStartNode56._components = [{ __classname__: 'a1b2c3d4', node: anonStartNode56, enabled: true, onStartGame() { anonStart56 = true; } }];
+                window.cc = {
+                    winSize: { width: 1015, height: 955 },
+                    director: { getRunningScene: () => ({ active: true, activeInHierarchy: true, _components: [], children: [anonStartNode56] }) }
+                };
+                const ok56a = await window.IOE.canvas.solveCanvasGame(true);
+
+                let directFallbackClick56 = '';
+                const fbBtnNode56 = { name: 'ansA', active: true, activeInHierarchy: true, visible: true, opacity: 255, children: [] };
+                const fbBtnComp56 = { btnIdx: 2, btnTxt: 'went', node: fbBtnNode56 };
+                const fbBtnNode56b = { name: 'ansB', active: true, activeInHierarchy: true, visible: true, opacity: 255, children: [] };
+                const fbBtnComp56b = { btnIdx: 3, btnTxt: 'go', node: fbBtnNode56b };
+                const fbTextComp56 = {
+                    canClick: true, buttons: [fbBtnComp56, fbBtnComp56b],
+                    questionModel: { questionId: 'q_fb_56', questionDescription: { content: 'Past tense of go:' }, questionContent: { content: 'Yesterday I ___ home.' } },
+                    onButtonClick(ev) { directFallbackClick56 = ev.currentTarget.name; this.canClick = false; }
+                };
+                window.IOE.state.correctAnswers.set('q_fb_56', 'went');
+                window.cc.director.getRunningScene = () => ({ active: true, activeInHierarchy: true, _components: [fbTextComp56], children: [fbBtnNode56, fbBtnNode56b] });
+                const ok56b = await window.IOE.canvas.solveCanvasGame(true);
+                delete window.cc;
+
+                const domMb56 = document.createElement('div');
+                domMb56.innerHTML = '<div class="quiz-box"><input id="mb56_1" type="text" maxlength="4"><input id="mb56_2" type="text" maxlength="6"></div>';
+                document.body.appendChild(domMb56);
+                const ok56c = window.IOE.auto.fillAnswer('last|talked', domMb56, { blanks: ['last', 'talked'] });
+                const mbVals56 = document.getElementById('mb56_1').value + '|' + document.getElementById('mb56_2').value;
+                domMb56.remove();
+                log('56. Anonymous StarGameButton onStartGame, TextContent.onButtonClick fallback & DOM multi-blank inputs work cleanly',
+                    ok56a && anonStart56 && ok56b && directFallbackClick56 === 'ansA' && ok56c && mbVals56 === 'last|talked');
+
                 // Final summary
-                const allPassed = failCount === 0 && passCount >= 54;
+                const allPassed = failCount === 0 && passCount >= 58;
                 document.title = allPassed ? 'YANZIOE_E2E_PASSED' : 'YANZIOE_E2E_FAILED';
                 log(`\n🎉 SUMMARY: ${passCount} PASSED, ${failCount} FAILS. STATUS: ${document.title}`, allPassed);
             } catch (err) {

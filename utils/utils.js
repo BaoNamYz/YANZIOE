@@ -212,9 +212,9 @@
     }
 
     function isHumanPacingActive() {
-        if (IOE.state?._forcePacingForTest) return true;
-        if (IOE.features?.humanPacing === false) return false;
-        if (IOE.featureConfigs?.questionMode === 'turbo') return false;
+        if (ioeState.state?._forcePacingForTest) return true;
+        if (ioeState.features?.humanPacing === false) return false;
+        if (ioeState.featureConfigs?.questionMode === 'turbo') return false;
         try {
             if (typeof location !== 'undefined' && !String(location.protocol || '').startsWith('http')) return false;
         } catch (e) {}
@@ -222,7 +222,7 @@
     }
 
     function getMinExamSeconds(totalItems = 10) {
-        let srv = Number(IOE.state?.serverTimeAuto || 0);
+        let srv = Number(ioeState.state?.serverTimeAuto || 0);
         try {
             if (!srv && typeof win.__require === 'function') {
                 const cd = win.__require('ClientData');
@@ -237,13 +237,13 @@
 
     async function waitUntilMinElapsed(targetMinSec, label = 'tránh quét tốc độ') {
         if (!isHumanPacingActive()) return 0;
-        const started = Number(IOE.state?.examStartedAt || Date.now());
+        const started = Number(ioeState.state?.examStartedAt || Date.now());
         let slept = 0;
         while (isHumanPacingActive()) {
             const elapsedSec = (Date.now() - started) / 1000;
             const remain = Math.ceil(targetMinSec - elapsedSec);
             if (remain <= 0) break;
-            IOE.state.lastPacingHeartbeat = Date.now();
+            ioeState.state.lastPacingHeartbeat = Date.now();
             if (slept === 0 || remain % 4 === 0) {
                 toast(`🛡️ Chờ thời gian ${label} tự nhiên (còn ${remain}s)...`, 3200);
             }
@@ -258,18 +258,18 @@
     async function waitQuestionReadTime(minMs = 2600, hasAudio = false) {
         if (!isHumanPacingActive()) return 0;
         const floor = hasAudio ? Math.max(minMs, 4200) : minMs;
-        const started = Number(IOE.state?.questStartedAt || Date.now());
+        const started = Number(ioeState.state?.questStartedAt || Date.now());
         const need = floor - (Date.now() - started);
         if (need <= 0) return 0;
         const waitMs = Math.min(need + Math.floor(Math.random() * 750), 9000);
-        IOE.state.lastPacingHeartbeat = Date.now();
+        ioeState.state.lastPacingHeartbeat = Date.now();
         await delay(waitMs);
         return waitMs;
     }
 
     let _devHarnessLicensed = false;
     const ioeState = {
-        version: '1.3.1',
+        version: '1.3.2',
         events,
         toast,
         delay,
