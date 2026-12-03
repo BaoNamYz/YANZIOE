@@ -1104,8 +1104,279 @@
                 log('38. Fills ALL 10 rows of live QuestDoanVanDienTu with active cc.Toggle checkMarks & stops looping once complete',
                     res38First === true && filled38 === 10 && allColor38 && res38Second === false);
 
+                // Test 39: Underlined phonetics <u>ch</u>air preservation + Gemini 2.5 thinking-part filtering
+                let prompt39 = '';
+                const prevKey39 = window.IOE.featureConfigs.apiKey;
+                const prevFetch39 = window.fetch;
+                window.IOE.featureConfigs.apiKey = 'AIzaSyTestPhonetics39';
+                window.fetch = async (url, opts) => {
+                    const body = JSON.parse(opts?.body || '{}');
+                    prompt39 = body?.contents?.[0]?.parts?.[0]?.text || '';
+                    return {
+                        ok: true, status: 200,
+                        text: async () => JSON.stringify({
+                            candidates: [{
+                                content: {
+                                    parts: [
+                                        { thought: true, text: 'Internal thought draft...' },
+                                        { text: JSON.stringify({ reason: '[ch] in chemistry is /k/, others /tʃ/', index: 1, answer: 'chemistry' }) }
+                                    ]
+                                }
+                            }]
+                        })
+                    };
+                };
+                const emph39 = window.IOE.question.preserveEmphasisText('<u>ch</u>emistry');
+                const res39 = await window.IOE.question.solveQuestion(
+                    'q_phonetics_39',
+                    'Choose the word with different underlined sound:',
+                    ['chair', 'chemistry', 'children', 'cheese'],
+                    '',
+                    { displayOptions: ['[ch]air', '[ch]emistry', '[ch]ildren', '[ch]eese'] }
+                );
+                window.fetch = prevFetch39;
+                window.IOE.featureConfigs.apiKey = prevKey39;
+                log('39. Preserves &lt;u&gt; underlined phonetics as [ch] & filters Gemini 2.5 thought parts',
+                    emph39 === '[ch]emistry' && prompt39.includes('[ch]emistry') && res39?.answer === 'chemistry' && res39?.thinking?.includes('/k/'));
+
+                // Test 40: Missing-letters extraction (sc__ol + "school" -> "ho", t_m_rrow + "tomorrow" -> "oo", a____ + "apple" -> "pple")
+                const m40a = window.IOE.question.extractMissingLetters('She goes to sc__ol every day.', 'school', 2);
+                const m40b = window.IOE.question.extractMissingLetters('See you t_m_rrow!', 'tomorrow', 2);
+                const m40c = window.IOE.question.extractMissingLetters('Eat an a____ daily.', 'apple', 4);
+                const m40d = window.IOE.question.extractMissingLetters('Three _____ later.', 'years', 5);
+                log('40. Missing-letters extractor aligns full words against underscore masks accurately',
+                    m40a === 'ho' && m40b === 'oo' && m40c === 'pple' && m40d === 'years');
+
+                // Test 41: Scoped Cloze Collocation (blank 2 does NOT pollute blank 7) + Cloze auto-Submit
+                window.IOE.state.clozeAnswers = {};
+                window.IOE.featureConfigs.apiKey = '';
+                const scopedClozePassage = 'Students depend (1) ___ teachers and are good (2) ___ English.';
+                const scopedClozeRows = [
+                    { index: 1, options: ['in', 'on', 'at', 'of'] },
+                    { index: 2, options: ['in', 'on', 'at', 'of'] }
+                ];
+                const scopedRes41 = await window.IOE.question.solveClozePassage(scopedClozePassage, scopedClozeRows);
+                let clozeAutoSubmitted41 = false;
+                const sub41Node = { name: 'btnSubmit', active: true, activeInHierarchy: true, visible: true, opacity: 255, children: [], convertToWorldSpaceAR: () => ({ x: 800, y: 100 }) };
+                function SubBtn41(evs) { this.interactable = true; this.clickEvents = evs || []; }
+                const sub41Comp = new SubBtn41([{ emit() { clozeAutoSubmitted41 = true; } }]);
+                sub41Comp.node = sub41Node;
+                sub41Node._components = [sub41Comp];
+                sub41Node.getComponent = () => sub41Comp;
+                const prevMode41 = window.IOE.featureConfigs.questionMode;
+                window.IOE.featureConfigs.questionMode = 'turbo';
+                window.IOE.state._lastSubmittedCloze = '';
+                window.IOE.state.clozeAnswers = { '1': 'on', '2': 'at' };
+                const makeRow41 = (qIdx, opts) => ({
+                    name: 'item_' + qIdx, active: true, activeInHierarchy: true, visible: true,
+                    children: opts.map(ans => {
+                        const t = new Toggle38();
+                        const n = { name: 'opt_' + ans, active: true, activeInHierarchy: true, visible: true, opacity: 255, dataAnswer: { questIdx: qIdx, answer: ans }, _components: [t], children: [], getComponent: (c) => (c === Toggle38 || c === 'cc.Toggle' ? t : null) };
+                        t.node = n;
+                        return n;
+                    })
+                });
+                const cloze41 = {
+                    questData: scopedClozePassage,
+                    txtQuestion: { node: { _components: [{ string: scopedClozePassage }], activeInHierarchy: true } },
+                    results: [],
+                    contentAnswer: { active: true, activeInHierarchy: true, children: [makeRow41(1, ['in', 'on', 'at', 'of']), makeRow41(2, ['in', 'on', 'at', 'of'])] }
+                };
+                const gp41 = { btnSubmit: sub41Comp, quest: cloze41 };
+                window.cc = {
+                    winSize: { width: 1280, height: 720 },
+                    Toggle: Toggle38, Button: SubBtn41, RichText: function () {},
+                    Component: { EventHandler: { emitEvents(evs, e) { for (const ev of evs) ev.emit([e]); } } },
+                    director: { getRunningScene: () => ({ active: true, activeInHierarchy: true, children: [{ active: true, activeInHierarchy: true, _components: [gp41, cloze41], children: [sub41Node] }] }) }
+                };
+                await window.IOE.canvas.solveCocosClozePassage(window.cc.director.getRunningScene());
+                delete window.cc;
+                window.IOE.state.clozeAnswers = {};
+                window.IOE.featureConfigs.questionMode = prevMode41;
+                log('41. Cloze collocations scope strictly per blank (1->on, 2->at) & auto-submits when btnSubmit exists',
+                    scopedRes41?.['1'] === 'on' && scopedRes41?.['2'] === 'at' && clozeAutoSubmitted41 === true);
+
+                // Test 42: 3-block Word Reordering + standalone punctuation tile ("?") + AI indexed order
+                const reo42Seq = [];
+                let reo42Sub = false;
+                function Btn42(evs) { this.interactable = true; this.clickEvents = evs || []; }
+                const tiles42 = ['your name', '?', 'What is'].map((txt, i) => {
+                    const node = { name: `t_${i}`, active: true, activeInHierarchy: true, visible: true, opacity: 255, _string: txt, children: [], convertToWorldSpaceAR: () => ({ x: 100 + i * 120, y: 240 }) };
+                    const b = new Btn42([{ emit() { node.opacity = 1; reo42Seq.push(txt); } }]);
+                    node._components = [b];
+                    node.getComponent = () => b;
+                    return node;
+                });
+                const sub42Node = { name: 'btnSubmit', active: true, activeInHierarchy: true, visible: true, opacity: 255, children: [], convertToWorldSpaceAR: () => ({ x: 800, y: 80 }) };
+                const sub42Btn = new Btn42([{ emit() { reo42Sub = true; } }]);
+                sub42Btn.node = sub42Node;
+                sub42Node._components = [sub42Btn];
+                sub42Node.getComponent = () => sub42Btn;
+                const reoComp42 = { listText: tiles42, listAnswer: [null, null, null], _enableClick: true };
+                window.cc = {
+                    winSize: { width: 1015, height: 955 },
+                    Button: Btn42,
+                    Component: { EventHandler: { emitEvents(evs, e) { for (const ev of evs) ev.emit([e]); } } },
+                    director: { getRunningScene: () => ({ active: true, activeInHierarchy: true, _components: [{ btnSubmit: sub42Btn, quest: reoComp42 }, reoComp42], children: [...tiles42, sub42Node] }) }
+                };
+                const prevKey42 = window.IOE.featureConfigs.apiKey;
+                const prevFetch42 = window.fetch;
+                window.IOE.featureConfigs.apiKey = 'AIzaSyTestReorder42';
+                window.fetch = async () => ({
+                    ok: true, status: 200,
+                    text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ reason: 'Question form', order: [2, 0, 1], answer: 'What is your name?' }) }] } }] })
+                });
+                const ok42 = await window.IOE.canvas.solveCocosWordReordering(window.cc.director.getRunningScene());
+                window.fetch = prevFetch42;
+                window.IOE.featureConfigs.apiKey = prevKey42;
+                delete window.cc;
+                log('42. Solves 3-block Word Reordering with standalone "?" tile using AI indexed permutation & submits',
+                    ok42 === true && reo42Seq.join('|') === 'What is|your name|?' && reo42Sub === true);
+
+                // Test 43: Matching Pairs direct ID match (even for image-to-image pairs)
+                const pairs43 = [];
+                function Btn43(evs) { this.interactable = true; this.clickEvents = evs || []; }
+                let sel43 = null;
+                const mkCard43 = (id, label, side) => {
+                    const node = { name: `c_${side}_${id}`, active: true, activeInHierarchy: true, visible: true, opacity: 255, dataAnswer: side === 'L' ? { id, content: label } : { id, ans: label }, children: [], convertToWorldSpaceAR: () => ({ x: 200, y: 200 }) };
+                    const b = new Btn43([{
+                        emit() {
+                            if (!sel43) sel43 = node;
+                            else {
+                                if (sel43.dataAnswer.id === node.dataAnswer.id) {
+                                    pairs43.push(node.dataAnswer.id);
+                                    sel43.opacity = 1; node.opacity = 1;
+                                }
+                                sel43 = null;
+                            }
+                        }
+                    }]);
+                    node._components = [b];
+                    node.getComponent = () => b;
+                    return node;
+                };
+                const mComp43 = {
+                    ctnCross: { active: true, activeInHierarchy: true, children: [mkCard43('p1', 'cat.png', 'L'), mkCard43('p2', 'dog.png', 'R'), mkCard43('p2', 'dog_word', 'L'), mkCard43('p1', 'cat_word', 'R')] },
+                    rootGame: { isEndGame: false }
+                };
+                window.cc = {
+                    winSize: { width: 1015, height: 955 }, Button: Btn43,
+                    Component: { EventHandler: { emitEvents(evs, e) { for (const ev of evs) ev.emit([e]); } } },
+                    director: { getRunningScene: () => ({ active: true, activeInHierarchy: true, _components: [mComp43], children: [mComp43.ctnCross] }) }
+                };
+                const ok43 = await window.IOE.canvas.solveCocosMatchingPairs(window.cc.director.getRunningScene());
+                delete window.cc;
+                log('43. Matching Pairs pairs cards via direct dataAnswer.id in 0ms', ok43 === true && pairs43.length === 2);
+
+                // Test 44: Modern React DOM generic <input>, letter-box maxlength=1, <select> & safe Next vs global Submit
+                const react44 = document.createElement('div');
+                react44.innerHTML = `
+                    <header><button id="hdr-submit-44" type="button">Nộp bài</button></header>
+                    <div class="tw-quiz-box">
+                        <div class="tw-stem">Fill the missing word:</div>
+                        <input id="tw-inp-44" type="text" class="w-full border rounded" value="">
+                        <button id="tw-next-44" type="button">Câu tiếp theo</button>
+                    </div>
+                    <div id="letter-box-44">
+                        <input type="text" maxlength="1"><input type="text" maxlength="1"><input type="text" maxlength="1">
+                    </div>
+                    <div id="select-box-44">
+                        <select id="sel-44"><option value="">-- Chọn --</option><option value="went">went</option><option value="go">go</option></select>
+                    </div>
+                `;
+                document.body.appendChild(react44);
+                let hdrSubClicked44 = false, nextClicked44 = false;
+                document.getElementById('hdr-submit-44').addEventListener('click', () => { hdrSubClicked44 = true; });
+                document.getElementById('tw-next-44').addEventListener('click', () => { nextClicked44 = true; });
+                const filledGenericInp = window.IOE.auto.fillAnswer('elephant', react44.querySelector('.tw-quiz-box'));
+                const filledLetters = window.IOE.auto.fillAnswer('cat', document.getElementById('letter-box-44'));
+                const letterVal = Array.from(document.querySelectorAll('#letter-box-44 input')).map(i => i.value).join('');
+                const filledSel = window.IOE.auto.fillAnswer('went', document.getElementById('select-box-44'));
+                const origNextBtn = document.getElementById('btn-next-action');
+                origNextBtn.style.display = 'none';
+                window.IOE.auto.clickNextButton(react44.querySelector('.tw-quiz-box'));
+                origNextBtn.style.display = '';
+                const inpVal44 = document.getElementById('tw-inp-44').value;
+                const selVal44 = document.getElementById('sel-44').value;
+                react44.remove();
+                log('44. React DOM fills generic <input>, letter-boxes ("cat"), <select> ("went") & clicks Next instead of global Submit',
+                    filledGenericInp && inpVal44 === 'elephant' && filledLetters && letterVal === 'cat' && filledSel && selVal44 === 'went' && nextClicked44 && !hdrSubClicked44);
+
+                // Test 45: GM_xmlhttpRequest ArrayBuffer -> base64 & Whisper FormData transport
+                const prevGm45 = window.GM_xmlhttpRequest;
+                let gmGotFormData45 = false;
+                window.GM_xmlhttpRequest = (cfg) => {
+                    if (cfg.responseType === 'arraybuffer') {
+                        const ab = new Uint8Array([65, 66, 67]).buffer;
+                        cfg.onload({ status: 200, response: ab, responseHeaders: 'Content-Type: audio/mpeg\r\n' });
+                    } else if (cfg.data instanceof FormData) {
+                        gmGotFormData45 = cfg.data.get('language') === 'en';
+                        cfg.onload({ status: 200, responseText: JSON.stringify({ text: 'hello world' }), responseHeaders: 'Content-Type: application/json\r\n' });
+                    }
+                };
+                const gmB64Res = await window.IOE.net.requestExternal('https://cdn.ioe.vn/a.mp3', { responseType: 'base64' });
+                const gmWhispRes = await window.IOE.net.requestExternal('https://api.groq.com/openai/v1/audio/transcriptions', { method: 'POST', multipartAudioBase64: gmB64Res.base64 });
+                if (prevGm45 === undefined) delete window.GM_xmlhttpRequest; else window.GM_xmlhttpRequest = prevGm45;
+                log('45. GM_xmlhttpRequest converts ArrayBuffer to base64 & sends Whisper FormData with language="en"',
+                    gmB64Res.ok === true && gmB64Res.base64 === 'QUJD' && gmWhispRes.ok === true && gmGotFormData45 === true);
+
+                // Test 46: Packet sniffer anti-pollution rejects distractors & LLM responses
+                window.IOE.state.correctAnswers.clear();
+                window.IOE.question.parsePacket({
+                    options: [
+                        { id: 'bad_1', answer: 'DISTRACTOR_A', isTrue: false },
+                        { questIdx: 1, answer: 'DISTRACTOR_B' }
+                    ],
+                    candidates: [{ content: { parts: [{ text: '{"answer":"OK"}' }] } }]
+                });
+                const clean46 = !window.IOE.state.correctAnswers.has('bad_1') && window.IOE.state.correctAnswers.size === 0;
+                log('46. Packet sniffer ignores distractor options (isTrue=false, questIdx) & internal LLM responses', clean46);
+
+                // Test 47: Groq Vision multimodal image_url & Qwen <think> stripping
+                const prevKey47 = window.IOE.featureConfigs.apiKey;
+                const prevFetch47 = window.fetch;
+                let groqSentImageUrl47 = false;
+                window.IOE.featureConfigs.apiKey = 'gsk_test_vision_47';
+                window.fetch = async (url, opts) => {
+                    const u = String(url);
+                    if (u.includes('cdn.ioe.vn/pic/')) {
+                        return { ok: true, status: 200, headers: { get: () => 'image/png' }, arrayBuffer: async () => new Uint8Array([137, 80, 78, 71]).buffer };
+                    }
+                    const b = JSON.parse(opts?.body || '{}');
+                    const content = b?.messages?.[0]?.content;
+                    groqSentImageUrl47 = Array.isArray(content) && content.some(p => p.type === 'image_url' && String(p.image_url?.url || '').startsWith('data:image/png;base64,'));
+                    return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content: '<think>Look at image: it is a bicycle.</think>{"reason":"image shows bicycle","answer":"bicycle"}' } }] }) };
+                };
+                const res47 = await window.IOE.question.solveQuestion('q_vis_47', 'What is in the picture?', ['car', 'bicycle'], '', { imageUrl: 'https://cdn.ioe.vn/pic/bike.png' });
+                window.fetch = prevFetch47;
+                window.IOE.featureConfigs.apiKey = prevKey47;
+                log('47. Groq Vision sends base64 image_url data URI & strips <think> tags cleanly',
+                    groqSentImageUrl47 === true && res47?.answer === 'bicycle');
+
+                // Test 48: Tier 0 word-bag reorder match + DienTu unlimited inputTxt (maxInput=0)
+                window.IOE.state.correctAnswers.clear();
+                window.IOE.state.correctAnswers.set('q_reo_48', 'She plays football every Sunday.');
+                const t0Reo48 = window.IOE.question.findTier0ReorderMatch(['every Sunday.', 'She', 'football', 'plays']);
+                let unlimitedSubmitted48 = '';
+                const dtComp48 = {
+                    canClick: true, inputTxt: '',
+                    updateQuestContent() {},
+                    onKeyEnterPress() { unlimitedSubmitted48 = this.inputTxt; },
+                    buttons: [],
+                    questionModel: { questionId: 'q_unlim_48', questionDescription: { content: 'Type the word:' }, questionContent: { content: 'Opposite of hot is ____', maxInput: 0 } }
+                };
+                window.IOE.state.correctAnswers.set('q_unlim_48', 'cold');
+                window.cc = {
+                    winSize: { width: 1015, height: 955 },
+                    director: { getRunningScene: () => ({ active: true, activeInHierarchy: true, _components: [dtComp48], children: [] }) }
+                };
+                const ok48 = await window.IOE.canvas.solveCanvasGame(true);
+                delete window.cc;
+                log('48. Tier 0 word-bag solves reorder in 0ms & DienTu fills unlimited inputTxt (maxInput=0)',
+                    t0Reo48 === 'She plays football every Sunday.' && ok48 === true && unlimitedSubmitted48 === 'cold');
+
                 // Final summary
-                const allPassed = failCount === 0 && passCount >= 40;
+                const allPassed = failCount === 0 && passCount >= 50;
                 document.title = allPassed ? 'YANZIOE_E2E_PASSED' : 'YANZIOE_E2E_FAILED';
                 log(`\n🎉 SUMMARY: ${passCount} PASSED, ${failCount} FAILS. STATUS: ${document.title}`, allPassed);
             } catch (err) {

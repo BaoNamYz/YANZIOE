@@ -235,6 +235,55 @@
     }
 
     /* ================= 2. CROSS-ORIGIN STORAGE & HARDWARE HWID ================= */
+    function idbRead(key) {
+        return new Promise((resolve) => {
+            try {
+                if (typeof indexedDB === 'undefined' || typeof location === 'undefined' || !/^https?:$/i.test(location.protocol || '')) {
+                    return resolve('');
+                }
+                let done = false;
+                const finish = (val) => { if (!done) { done = true; resolve(val); } };
+                setTimeout(() => finish(''), 350);
+                const req = indexedDB.open('yanzioe_kv_v1', 1);
+                req.onupgradeneeded = () => {
+                    const db = req.result;
+                    if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv');
+                };
+                req.onsuccess = () => {
+                    try {
+                        const db = req.result;
+                        const tx = db.transaction('kv', 'readonly');
+                        const g = tx.objectStore('kv').get(key);
+                        g.onsuccess = () => { db.close(); finish(typeof g.result === 'string' ? g.result : ''); };
+                        g.onerror = () => { db.close(); finish(''); };
+                    } catch (e) { finish(''); }
+                };
+                req.onerror = () => finish('');
+            } catch (e) { resolve(''); }
+        });
+    }
+
+    function idbWrite(key, val) {
+        try {
+            if (typeof indexedDB === 'undefined' || typeof location === 'undefined' || !/^https?:$/i.test(location.protocol || '')) return;
+            const req = indexedDB.open('yanzioe_kv_v1', 1);
+            req.onupgradeneeded = () => {
+                const db = req.result;
+                if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv');
+            };
+            req.onsuccess = () => {
+                try {
+                    const db = req.result;
+                    const tx = db.transaction('kv', 'readwrite');
+                    if (val) tx.objectStore('kv').put(val, key);
+                    else tx.objectStore('kv').delete(key);
+                    tx.oncomplete = () => db.close();
+                    tx.onerror = () => db.close();
+                } catch (e) {}
+            };
+        } catch (e) {}
+    }
+
     async function kvGet(key) {
         try {
             if (document.documentElement?.dataset?.ioeBridge === '1') {
@@ -267,6 +316,10 @@
             const m = new RegExp('(?:^|;\\s*)' + key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '=([^;]+)').exec(document.cookie || '');
             if (m) return decodeURIComponent(m[1]);
         } catch (e) {}
+        try {
+            const idbVal = await idbRead(key);
+            if (idbVal) return idbVal;
+        } catch (e) {}
         return '';
     }
 
@@ -298,6 +351,7 @@
             if (v) document.cookie = `${key}=${encodeURIComponent(v)}; path=/${rootDom}; max-age=315360000; SameSite=Lax`;
             else document.cookie = `${key}=; path=/${rootDom}; max-age=0; SameSite=Lax`;
         } catch (e) {}
+        try { idbWrite(key, v); } catch (e) {}
     }
 
     let cachedHwid = '';
@@ -566,8 +620,10 @@
     }
 
     async function bootstrapLicenseGate() {
-        if (document.documentElement?.dataset?.ioeBridge !== '1' && typeof location !== 'undefined' && location.protocol.startsWith('http')) {
-            await new Promise(r => setTimeout(r, 85));
+        if (typeof location !== 'undefined' && location.protocol.startsWith('http')) {
+            for (let i = 0; i < 10 && document.documentElement?.dataset?.ioeBridge !== '1'; i++) {
+                await new Promise(r => setTimeout(r, 25));
+            }
         }
         const hwid = await getHardwareHwid();
         licenseState.hwid = hwid;

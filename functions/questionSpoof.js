@@ -4,8 +4,81 @@
     const IOE = global.IOE || win.IOE;
     if (!IOE) return;
 
+    const origJsonParse = JSON.parse.bind(JSON);
+
     function checkLicensed() {
         return !!IOE.license?.verifySeal?.('93e7d590b85d867a');
+    }
+
+    function preserveEmphasisText(raw) {
+        if (!raw || typeof raw !== 'string') return '';
+        return raw
+            .replace(/<u\b[^>]*>([\s\S]*?)<\/u>/gi, '[$1]')
+            .replace(/<span\b[^>]*style=["'][^"']*underline[^"']*["'][^>]*>([\s\S]*?)<\/span>/gi, '[$1]')
+            .replace(/<color=[^>]+>([\s\S]*?)<\/c(?:olor)?>/gi, (m, inner) => {
+                const cleanInner = String(inner || '').trim();
+                return (cleanInner.length >= 1 && cleanInner.length <= 4 && !/\s/.test(cleanInner)) ? `[${cleanInner}]` : cleanInner;
+            })
+            .replace(/<[^>]+>/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+    }
+
+    function extractMissingLetters(questionText, answerStr, maxInput = 0, fullWordHint = '') {
+        const rawAns = String(answerStr || '').trim();
+        const maxN = Number(maxInput || 0);
+        if (!rawAns || maxN <= 0) return rawAns;
+
+        const qClean = String(questionText || '').replace(/<[^>]+>/g, ' ');
+        const candidates = [];
+        if (fullWordHint && String(fullWordHint).trim()) candidates.push(String(fullWordHint).trim());
+        candidates.push(rawAns);
+
+        // Locate partial word masks whose underscore count matches maxInput (e.g. "sc__ol", "t_m_rrow", "b _ a u t _ f _ l", "a____")
+        const masks = [];
+        const spacedRx = /\b([a-zA-Z_](?:\s+[a-zA-Z_]){2,})\b/g;
+        let sm;
+        while ((sm = spacedRx.exec(qClean)) !== null) {
+            const compact = sm[1].replace(/\s+/g, '');
+            const uCount = (compact.match(/_/g) || []).length;
+            if (uCount === maxN && /[a-zA-Z]/.test(compact)) masks.push(compact);
+        }
+        const compactRx = /\b([a-zA-Z']*_[a-zA-Z'_]*)\b/g;
+        let cm;
+        while ((cm = compactRx.exec(qClean)) !== null) {
+            const tok = cm[1];
+            const uCount = (tok.match(/_/g) || []).length;
+            if (uCount === maxN && /[a-zA-Z]/.test(tok)) masks.push(tok);
+        }
+
+        // Try aligning full word candidates against each partial mask to extract exact missing letters
+        for (const mask of masks) {
+            const parts = mask.split(/(_+)/);
+            const rxStr = '^' + parts.map(p => {
+                if (!p) return '';
+                if (/^_+$/.test(p)) return `([a-zA-Z']{${p.length}})`;
+                return p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            }).join('') + '$';
+            const rx = new RegExp(rxStr, 'i');
+            for (const cand of candidates) {
+                const wordsInCand = cand.split(/\s+/).map(w => w.replace(/[^a-zA-Z']/g, '')).filter(Boolean);
+                const toCheck = [cand.replace(/[^a-zA-Z']/g, ''), ...wordsInCand];
+                for (const w of toCheck) {
+                    if (w.length !== mask.length) continue;
+                    const m = rx.exec(w);
+                    if (m) {
+                        const extracted = m.slice(1).join('');
+                        if (extracted.length === maxN) return extracted;
+                    }
+                }
+            }
+        }
+
+        // Exact length check (prefer raw trimmed first so phrases with spaces match, then stripped letters)
+        if (rawAns.length === maxN) return rawAns;
+        const lettersOnly = rawAns.replace(/[^a-zA-Z0-9']/g, '');
+        if (lettersOnly.length === maxN) return lettersOnly;
+        return rawAns.slice(0, maxN);
     }
 
     /* ================= 1. ADAPTIVE MISTAKE MEMORY ================= */
@@ -137,12 +210,22 @@
         'yellow', 'yesterday', 'young', 'zebra'
     ];
 
-    function solveLocalEnglish(qText, options = []) {
+    function solveLocalEnglish(qText, options = [], mediaOpts = null) {
         if (!qText) return null;
 
         // 1. Irregular verb lookup
         for (const [v, p] of Object.entries(IRREGULAR_VERBS)) {
-            if (new RegExp(`past\\s+(?:tense|participle)\\s+of\\s+['"]?${v}['"]?`, 'i').test(qText)) {
+            const verbRx = new RegExp(`past\\s+(tense|participle)\\s+of\\s+['"]?${v}['"]?`, 'i');
+            const vm = verbRx.exec(qText);
+            if (vm) {
+                if (Array.isArray(options) && options.length > 0) {
+                    const [pastSimple, pastPart] = p.split('/').map(s => s.trim());
+                    const targetPool = vm[1].toLowerCase() === 'participle'
+                        ? pastPart.split(',').map(s => s.trim().toLowerCase())
+                        : pastSimple.split(',').map(s => s.trim().toLowerCase());
+                    const matched = options.find(o => targetPool.includes(stripOptionPrefix(o).toLowerCase()));
+                    if (matched) return { answer: stripOptionPrefix(matched), tier: 'Tier 1 (Local CAS 0ms)' };
+                }
                 return { answer: p, tier: 'Tier 1 (Local CAS 0ms)' };
             }
         }
@@ -159,14 +242,20 @@
             if (res !== null) return { answer: String(res), tier: 'Tier 1 (Local CAS 0ms)' };
         }
 
-        // 3. Partial hidden-letter puzzle (e.g. "b _ a u t _ f _ l" or "el_ph_nt")
+        // Never blindly guess hidden-letter puzzles when Audio or Image media is present (must defer to multimodal AI)
+        if (mediaOpts?.audioUrl || mediaOpts?.imageUrl) return null;
+
+        // 3. Partial hidden-letter puzzle (only if unambiguous single match in LETTER_BANK)
         const spacedMask = /(?:\b[a-zA-Z_](?:\s+[a-zA-Z_]){2,}\b)/.exec(qText);
         if (spacedMask && spacedMask[0].includes('_')) {
             const pat = spacedMask[0].replace(/\s+/g, '').toLowerCase();
-            if (pat.includes('_') && pat.length >= 3) {
+            if (pat.includes('_') && /[a-z]/.test(pat) && pat.length >= 4) {
                 const rx = new RegExp('^' + pat.replace(/_/g, '[a-z]') + '$');
-                const cand = LETTER_BANK.find(w => w.length === pat.length && rx.test(w));
-                if (cand) return { answer: cand, tier: 'Tier 1 (Word Pattern 0ms)' };
+                const cands = LETTER_BANK.filter(w => w.length === pat.length && rx.test(w));
+                if (cands.length === 1) {
+                    const ans = mediaOpts?.maxInput > 0 ? extractMissingLetters(qText, cands[0], mediaOpts.maxInput, cands[0]) : cands[0];
+                    return { answer: ans, tier: 'Tier 1 (Word Pattern 0ms)' };
+                }
             }
         }
         const compactMask = /\b([a-zA-Z]*_[a-zA-Z_]*)\b/.exec(qText);
@@ -174,9 +263,10 @@
             const pat = compactMask[1].toLowerCase();
             if (/^[a-z_]+$/.test(pat) && /[a-z]/.test(pat) && pat.includes('_')) {
                 const rx = new RegExp('^' + pat.replace(/_/g, '[a-z]') + '$');
-                const cand = LETTER_BANK.find(w => w.length === pat.length && rx.test(w));
-                if (cand && (!options.length || options.some(o => stripOptionPrefix(o).toLowerCase() === cand))) {
-                    return { answer: cand, tier: 'Tier 1 (Word Pattern 0ms)' };
+                const cands = LETTER_BANK.filter(w => w.length === pat.length && rx.test(w));
+                if (cands.length === 1 && (!options.length || options.some(o => stripOptionPrefix(o).toLowerCase() === cands[0]))) {
+                    const ans = mediaOpts?.maxInput > 0 ? extractMissingLetters(qText, cands[0], mediaOpts.maxInput, cands[0]) : cands[0];
+                    return { answer: ans, tier: 'Tier 1 (Word Pattern 0ms)' };
                 }
             }
         }
@@ -187,8 +277,19 @@
     /* ================= 4. TIER 2: AI SOLVER (AUTO-DISCOVERING GEMINI / GROQ / OPENROUTER) ================= */
     let lastAiError = '';
     const discoveredModelsCache = new Map();
+    const mediaBase64Cache = new Map();
 
-    async function extRequestJson(endpoint, method = 'POST', headers = {}, payloadObj = null, timeoutMs = 8500) {
+    function stripReasoningTags(txt) {
+        return String(txt || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+    }
+
+    function promoteWorkingModel(cacheKey, workingModel, list) {
+        if (!cacheKey || !workingModel) return;
+        const rest = (list || []).filter(x => x !== workingModel);
+        discoveredModelsCache.set(cacheKey, { ts: Date.now(), models: [workingModel, ...rest] });
+    }
+
+    async function extRequestJson(endpoint, method = 'POST', headers = {}, payloadObj = null, timeoutMs = 18000) {
         const reqExt = IOE.net?.requestExternal;
         const bodyStr = (method === 'GET' || payloadObj === null) ? undefined : JSON.stringify(payloadObj);
         if (reqExt) {
@@ -214,34 +315,34 @@
         let found = [];
         try {
             if (provider === 'gemini') {
-                const r = await extRequestJson(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`, 'GET', {}, null, 6000);
+                const r = await extRequestJson(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`, 'GET', {}, null, 8000);
                 if (r?.ok && r.text) {
-                    const j = JSON.parse(r.text);
+                    const j = origJsonParse(r.text);
                     found = (j.models || [])
                         .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
                         .map(m => String(m.name || '').replace(/^models\//, ''))
-                        .filter(n => /flash/i.test(n) && !/(tts|live|image|audio|embedding|vision)/i.test(n))
+                        .filter(n => /flash/i.test(n) && !/(tts|live|image|audio|embedding|vision|thinking)/i.test(n))
                         .sort((a, b) => b.localeCompare(a))
-                        .slice(0, 5);
+                        .slice(0, 6);
                 }
             } else if (provider === 'groq') {
-                const r = await extRequestJson('https://api.groq.com/openai/v1/models', 'GET', { 'Authorization': `Bearer ${apiKey}` }, null, 6000);
+                const r = await extRequestJson('https://api.groq.com/openai/v1/models', 'GET', { 'Authorization': `Bearer ${apiKey}` }, null, 8000);
                 if (r?.ok && r.text) {
-                    const j = JSON.parse(r.text);
+                    const j = origJsonParse(r.text);
                     const allIds = (j.data || [])
                         .map(m => String(m.id || ''))
                         .filter(id => id && !/(whisper|tts|guard|safeguard|orpheus|embed)/i.test(id));
-                    const prio = (id) => (/llama-3\.3|gpt-oss-120b/.test(id) ? 0 : /gpt-oss|qwen|llama-3/.test(id) ? 1 : 2);
+                    const prio = (id) => (/llama-3\.3|llama-4-scout|gpt-oss-120b/.test(id) ? 0 : /gpt-oss|qwen|llama-3/.test(id) ? 1 : 2);
                     found = allIds.sort((a, b) => prio(a) - prio(b)).slice(0, 6);
                 }
             } else if (provider === 'openrouter') {
-                const r = await extRequestJson('https://openrouter.ai/api/v1/models', 'GET', {}, null, 6000);
+                const r = await extRequestJson('https://openrouter.ai/api/v1/models', 'GET', {}, null, 8000);
                 if (r?.ok && r.text) {
-                    const j = JSON.parse(r.text);
+                    const j = origJsonParse(r.text);
                     found = (j.data || [])
                         .map(m => String(m.id || ''))
                         .filter(id => id.endsWith(':free') && !/(embed|whisper|tts)/i.test(id))
-                        .slice(0, 5);
+                        .slice(0, 6);
                 }
             }
         } catch (e) {}
@@ -255,11 +356,10 @@
     async function callGeminiApi(apiKey, prompt, expectJson = true, inlineParts = []) {
         const cacheKey = `gemini:${String(apiKey || '').slice(0, 10)}`;
         const initialModels = discoveredModelsCache.get(cacheKey)?.models || [
-            'gemini-3.8-flash',
-            'gemini-3.5-flash-lite',
-            'gemini-3.6-flash',
             'gemini-2.5-flash',
-            'gemini-2.5-flash-lite'
+            'gemini-2.5-flash-lite',
+            'gemini-2.0-flash',
+            'gemini-2.0-flash-lite'
         ];
 
         const contentParts = [{ text: prompt }, ...(Array.isArray(inlineParts) ? inlineParts : [])];
@@ -267,29 +367,47 @@
         async function tryList(models) {
             let authFatal = false;
             for (const m of models) {
-                try {
-                    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${encodeURIComponent(apiKey)}`;
-                    const genCfg = { temperature: 0.1, maxOutputTokens: 1000 };
-                    if (expectJson) genCfg.responseMimeType = 'application/json';
-                    const r = await extRequestJson(endpoint, 'POST', { 'Content-Type': 'application/json' }, {
-                        contents: [{ parts: contentParts }],
-                        generationConfig: genCfg
-                    }, 8500);
+                let useThinkingZero = /gemini-2\.5|gemini-3/i.test(m);
+                let wantJson = expectJson;
+                for (let pass = 0; pass < 2; pass++) {
+                    try {
+                        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${encodeURIComponent(apiKey)}`;
+                        const genCfg = { temperature: 0.05, maxOutputTokens: 2048 };
+                        if (wantJson) genCfg.responseMimeType = 'application/json';
+                        if (useThinkingZero) genCfg.thinkingConfig = { thinkingBudget: 0 };
+                        const r = await extRequestJson(endpoint, 'POST', { 'Content-Type': 'application/json' }, {
+                            contents: [{ parts: contentParts }],
+                            generationConfig: genCfg
+                        }, 18000);
 
-                    if (r && r.ok && r.text) {
-                        const j = JSON.parse(r.text);
-                        const txt = j?.candidates?.[0]?.content?.parts?.[0]?.text;
-                        if (txt) { lastAiError = ''; return { txt }; }
-                    } else if (r) {
-                        lastAiError = `Gemini ${m}: HTTP ${r.status} ${(r.text || r.error || '').slice(0, 120)}`;
-                        if (r.status === 401 || r.status === 403 || (r.status === 400 && /API key/i.test(r.text || ''))) {
-                            authFatal = true;
-                            break;
+                        if (r && r.ok && r.text) {
+                            const j = origJsonParse(r.text);
+                            const parts = j?.candidates?.[0]?.content?.parts || [];
+                            const nonThought = parts.filter(p => !p.thought && typeof p.text === 'string').map(p => p.text).join('').trim();
+                            const txt = nonThought || parts.map(p => p.text || '').join('').trim();
+                            if (txt) {
+                                lastAiError = '';
+                                promoteWorkingModel(cacheKey, m, models);
+                                return { txt: stripReasoningTags(txt) };
+                            }
+                        } else if (r) {
+                            lastAiError = `Gemini ${m}: HTTP ${r.status} ${(r.text || r.error || '').slice(0, 140)}`;
+                            if (r.status === 400 && (useThinkingZero || wantJson) && /thinkingConfig|responseMimeType|json/i.test(r.text || '')) {
+                                useThinkingZero = false;
+                                if (/responseMimeType|json/i.test(r.text || '')) wantJson = false;
+                                continue;
+                            }
+                            if (r.status === 401 || r.status === 403 || (r.status === 400 && /API key/i.test(r.text || ''))) {
+                                authFatal = true;
+                                break;
+                            }
                         }
+                    } catch (e) {
+                        lastAiError = `Gemini ${m}: ${e?.message || e}`;
                     }
-                } catch (e) {
-                    lastAiError = `Gemini ${m}: ${e?.message || e}`;
+                    break;
                 }
+                if (authFatal) break;
             }
             return { txt: null, authFatal };
         }
@@ -307,9 +425,14 @@
         return null;
     }
 
-    async function callOpenAiCompat(endpoint, apiKey, defaultModels, prompt, useJsonFormat = true, providerTag = 'groq') {
-        const cacheKey = `${providerTag}:${String(apiKey || '').slice(0, 10)}`;
+    async function callOpenAiCompat(endpoint, apiKey, defaultModels, prompt, useJsonFormat = true, providerTag = 'groq', imageDataUrls = []) {
+        const hasImages = Array.isArray(imageDataUrls) && imageDataUrls.length > 0;
+        const cacheKey = `${providerTag}${hasImages ? ':vl' : ''}:${String(apiKey || '').slice(0, 10)}`;
         const initialModels = discoveredModelsCache.get(cacheKey)?.models || defaultModels;
+
+        const msgContent = hasImages
+            ? [{ type: 'text', text: prompt }, ...imageDataUrls.map(u => ({ type: 'image_url', image_url: { url: u } }))]
+            : prompt;
 
         async function tryList(models) {
             let authFatal = false;
@@ -319,21 +442,25 @@
                     try {
                         const bodyObj = {
                             model,
-                            messages: [{ role: 'user', content: prompt }],
-                            temperature: 0.1
+                            messages: [{ role: 'user', content: msgContent }],
+                            temperature: 0.05
                         };
                         if (wantJson) bodyObj.response_format = { type: 'json_object' };
                         const r = await extRequestJson(endpoint, 'POST', {
                             'Content-Type': 'application/json',
                             'Authorization': `Bearer ${apiKey}`
-                        }, bodyObj, 8500);
+                        }, bodyObj, 18000);
 
                         if (r && r.ok && r.text) {
-                            const j = JSON.parse(r.text);
-                            const txt = j?.choices?.[0]?.message?.content || '';
-                            if (txt) { lastAiError = ''; return { txt }; }
+                            const j = origJsonParse(r.text);
+                            const txt = stripReasoningTags(j?.choices?.[0]?.message?.content || '');
+                            if (txt) {
+                                lastAiError = '';
+                                promoteWorkingModel(cacheKey, model, models);
+                                return { txt };
+                            }
                         } else if (r) {
-                            lastAiError = `${model}: HTTP ${r.status} ${(r.text || r.error || '').slice(0, 120)}`;
+                            lastAiError = `${model}: HTTP ${r.status} ${(r.text || r.error || '').slice(0, 140)}`;
                             if (r.status === 400 && wantJson && /response_format|json/i.test(r.text || '')) {
                                 wantJson = false;
                                 continue;
@@ -372,12 +499,46 @@
         return cfg || 'gemini';
     }
 
-    async function fetchMediaBase64(url) {
-        if (!url || !IOE.net?.requestExternal) return null;
+    function resolveAbsoluteMediaUrl(url) {
+        const raw = String(url || '').trim();
+        if (!raw) return '';
+        if (/^data:/i.test(raw)) return raw;
         try {
-            const r = await IOE.net.requestExternal(url, { method: 'GET', responseType: 'base64', timeoutMs: 12000 });
-            if (r?.ok && r.base64) return { base64: r.base64, contentType: r.contentType || '' };
+            if (/^https?:\/\//i.test(raw)) return raw;
+            if (typeof location !== 'undefined' && /^https?:/i.test(location.protocol || '')) {
+                return new URL(raw, location.href).href;
+            }
         } catch (e) {}
+        return raw;
+    }
+
+    async function fetchMediaBase64(url) {
+        const absUrl = resolveAbsoluteMediaUrl(url);
+        if (!absUrl || !IOE.net?.requestExternal) return null;
+        if (mediaBase64Cache.has(absUrl)) return mediaBase64Cache.get(absUrl);
+
+        const tryUrls = [absUrl];
+        if (/\.mp3(\?|$)/i.test(absUrl)) {
+            const swapped = /\.mp3(\?|$)/.test(absUrl)
+                ? absUrl.replace(/\.mp3(\?|$)/, '.MP3$1')
+                : absUrl.replace(/\.MP3(\?|$)/, '.mp3$1');
+            if (swapped !== absUrl) tryUrls.push(swapped);
+        }
+
+        for (const u of tryUrls) {
+            try {
+                const r = await IOE.net.requestExternal(u, { method: 'GET', responseType: 'base64', timeoutMs: 14000 });
+                if (r?.ok && r.base64) {
+                    const out = { base64: r.base64, contentType: r.contentType || '' };
+                    if (mediaBase64Cache.size >= 24) {
+                        const firstK = mediaBase64Cache.keys().next().value;
+                        mediaBase64Cache.delete(firstK);
+                    }
+                    mediaBase64Cache.set(absUrl, out);
+                    return out;
+                }
+            } catch (e) {}
+        }
         return null;
     }
 
@@ -389,17 +550,17 @@
                 headers: { 'Authorization': `Bearer ${apiKey}` },
                 multipartAudioBase64: audioBase64,
                 whisperModel: 'whisper-large-v3-turbo',
-                timeoutMs: 12000
+                timeoutMs: 16000
             });
             if (r?.ok && r.text) {
-                const j = JSON.parse(r.text);
+                const j = origJsonParse(r.text);
                 return String(j?.text || '').trim();
             }
         } catch (e) {}
         return '';
     }
 
-    async function callAiRaw(prompt, inlineParts = []) {
+    async function callAiRaw(prompt, inlineParts = [], imageDataUrls = []) {
         const apiKey = (IOE.featureConfigs?.apiKey || '').trim();
         if (!apiKey) { lastAiError = 'Chưa nhập API Key'; return null; }
         const provider = detectProvider(apiKey);
@@ -407,25 +568,23 @@
             return await callGeminiApi(apiKey, prompt, true, inlineParts);
         }
         if (provider === 'groq') {
-            return await callOpenAiCompat('https://api.groq.com/openai/v1/chat/completions', apiKey, [
-                'llama-3.3-70b-versatile',
-                'openai/gpt-oss-120b',
-                'openai/gpt-oss-20b',
-                'qwen/qwen3-32b',
-                'llama-3.1-8b-instant'
-            ], prompt, true, 'groq');
+            const hasImgs = Array.isArray(imageDataUrls) && imageDataUrls.length > 0;
+            const groqModels = hasImgs
+                ? ['meta-llama/llama-4-scout-17b-16e-instruct', 'meta-llama/llama-4-maverick-17b-128e-instruct', 'llama-3.3-70b-versatile']
+                : ['llama-3.3-70b-versatile', 'meta-llama/llama-4-scout-17b-16e-instruct', 'qwen/qwen3-32b', 'llama-3.1-8b-instant'];
+            return await callOpenAiCompat('https://api.groq.com/openai/v1/chat/completions', apiKey, groqModels, prompt, true, 'groq', imageDataUrls);
         }
         return await callOpenAiCompat('https://openrouter.ai/api/v1/chat/completions', apiKey, [
             'openrouter/free',
-            'google/gemma-4-31b-it:free',
-            'google/gemma-4-26b-a4b-it:free',
-            'nvidia/nemotron-3.5-super-vl:free'
-        ], prompt, true, 'openrouter');
+            'google/gemma-3-27b-it:free',
+            'meta-llama/llama-3.3-70b-instruct:free',
+            'qwen/qwen3-32b:free'
+        ], prompt, true, 'openrouter', imageDataUrls);
     }
 
-    function resolveOptionAnswer(rawAns, options = []) {
+    function resolveOptionAnswer(rawAns, options = [], chosenIndex = null) {
         let ans = String(rawAns || '').trim();
-        if (!ans || !Array.isArray(options) || options.length === 0) return ans;
+        if (!Array.isArray(options) || options.length === 0) return ans;
         const cleanOpts = options.map(stripOptionPrefix);
         // Handle True/False normalization when options are explicitly True & False
         if (cleanOpts.length === 2 && cleanOpts.some(o => /^true$/i.test(o)) && cleanOpts.some(o => /^false$/i.test(o))) {
@@ -436,6 +595,9 @@
             if (/^(false|sai|no|0|f)$/i.test(lo) || (cleanOpts[0].toLowerCase() === 'false' && /^a\.?$/i.test(lo)) || (cleanOpts[1].toLowerCase() === 'false' && /^b\.?$/i.test(lo))) {
                 return cleanOpts.find(o => /^false$/i.test(o)) || 'False';
             }
+            if (typeof chosenIndex === 'number' && chosenIndex >= 0 && chosenIndex < cleanOpts.length) {
+                return cleanOpts[chosenIndex];
+            }
         }
         // Handle single option letter "A", "B", "C", "D" or "A."
         const mLet = /^([A-Da-d])\.?$/.exec(ans);
@@ -443,7 +605,36 @@
             const idx = mLet[1].toUpperCase().charCodeAt(0) - 65;
             if (cleanOpts[idx]) return cleanOpts[idx];
         }
+        // Strip accidental prefix like "B. London" -> "London" if it matches an option
+        const strippedAns = stripOptionPrefix(ans);
+        const exactMatch = cleanOpts.find(o => o.toLowerCase() === strippedAns.toLowerCase());
+        if (exactMatch) return exactMatch;
+        // Strip emphasis brackets "[ch]air" -> "chair" when matching against plain options
+        const unbracketed = strippedAns.replace(/\[([^\]]+)\]/g, '$1');
+        const unbMatch = cleanOpts.find(o => o.replace(/\[([^\]]+)\]/g, '$1').toLowerCase() === unbracketed.toLowerCase());
+        if (unbMatch) return unbMatch;
+        // Fallback to explicit valid 0-based index returned by AI (e.g. image options or long sentences)
+        if (typeof chosenIndex === 'number' && Number.isInteger(chosenIndex) && chosenIndex >= 0 && chosenIndex < cleanOpts.length) {
+            return cleanOpts[chosenIndex];
+        }
         return ans;
+    }
+
+    function extractJsonPayload(raw) {
+        const cleaned = stripReasoningTags(raw).replace(/```json\s*/gi, '').replace(/```\s*/g, '').trim();
+        try {
+            const direct = origJsonParse(cleaned);
+            if (direct && typeof direct === 'object') return direct;
+        } catch (e) {}
+        const firstBrace = cleaned.indexOf('{');
+        const lastBrace = cleaned.lastIndexOf('}');
+        if (firstBrace >= 0 && lastBrace > firstBrace) {
+            try {
+                const sliced = origJsonParse(cleaned.slice(firstBrace, lastBrace + 1));
+                if (sliced && typeof sliced === 'object') return sliced;
+            } catch (e) {}
+        }
+        return null;
     }
 
     async function solveWithAi(qId, qText, options = [], taskHint = '', mediaOpts = null) {
@@ -453,12 +644,17 @@
 
         const wrongList = getWrongAnswers(qId);
         const wrongNote = wrongList.length ? `\nKnown WRONG options (NEVER pick these): ${wrongList.join(', ')}` : '';
+        const displayOpts = (Array.isArray(mediaOpts?.displayOptions) && mediaOpts.displayOptions.length === options.length)
+            ? mediaOpts.displayOptions
+            : options;
         const cleanOpts = (options || []).map(o => stripOptionPrefix(o)).filter(Boolean);
-        const optsText = cleanOpts.length
-            ? `\nOptions:\n${cleanOpts.map((o, i) => `${String.fromCharCode(65 + i)}. ${o}`).join('\n')}`
+        const promptOpts = (displayOpts || []).map(o => stripOptionPrefix(o)).filter(Boolean);
+        const optsText = promptOpts.length
+            ? `\nOptions:\n${promptOpts.map((o, i) => `${i} (${String.fromCharCode(65 + i)}). ${o}`).join('\n')}`
             : '';
 
         const inlineParts = [];
+        const imageDataUrls = [];
         let audioTranscriptNote = '';
         if (mediaOpts?.audioUrl) {
             const media = await fetchMediaBase64(mediaOpts.audioUrl);
@@ -471,54 +667,117 @@
                 }
             }
         }
-        if (mediaOpts?.imageUrl && provider === 'gemini') {
+        if (mediaOpts?.imageUrl) {
             const img = await fetchMediaBase64(mediaOpts.imageUrl);
             if (img?.base64) {
-                inlineParts.push({ inlineData: { mimeType: img.contentType || 'image/jpeg', data: img.base64 } });
+                const mime = img.contentType || 'image/jpeg';
+                if (provider === 'gemini') {
+                    inlineParts.push({ inlineData: { mimeType: mime, data: img.base64 } });
+                } else {
+                    imageDataUrls.push(`data:${mime};base64,${img.base64}`);
+                }
             }
         }
-        if (Array.isArray(mediaOpts?.optionImageUrls) && mediaOpts.optionImageUrls.length > 0 && provider === 'gemini') {
-            const optImgs = await Promise.all(mediaOpts.optionImageUrls.slice(0, 4).map(u => fetchMediaBase64(u)));
+        if (Array.isArray(mediaOpts?.optionImageUrls) && mediaOpts.optionImageUrls.length > 0) {
+            const optImgs = await Promise.all(mediaOpts.optionImageUrls.slice(0, 4).map(u => u ? fetchMediaBase64(u) : null));
             optImgs.forEach((img, idx) => {
                 if (img?.base64) {
-                    inlineParts.push({ inlineData: { mimeType: img.contentType || 'image/jpeg', data: img.base64 } });
-                    audioTranscriptNote += `\n[Option ${idx + 1} (${cleanOpts[idx] || idx + 1}) image attached]`;
+                    const mime = img.contentType || 'image/jpeg';
+                    if (provider === 'gemini') {
+                        inlineParts.push({ inlineData: { mimeType: mime, data: img.base64 } });
+                    } else {
+                        imageDataUrls.push(`data:${mime};base64,${img.base64}`);
+                    }
+                    audioTranscriptNote += `\n[Option ${idx} (${String.fromCharCode(65 + idx)}: ${cleanOpts[idx] || idx + 1}) image attached]`;
                 }
             });
         }
 
         const isTrueFalse = cleanOpts.length === 2 && cleanOpts.some(o => /^true$/i.test(o)) && cleanOpts.some(o => /^false$/i.test(o));
+        const hasUnderlinedBracket = /\[[a-zA-Z]{1,6}\]/.test(qText + ' ' + promptOpts.join(' '));
+        const emphasisHint = hasUnderlinedBracket
+            ? '\nIMPORTANT: Square brackets like [ch] or [s] mark the UNDERLINED part of a word for pronunciation/error-identification questions. Compare exact IPA sounds of the bracketed letters in "reason" first.'
+            : '';
+
         let instruction = '';
+        let jsonSpec = '{"reason": "brief 1-line grammar/IPA/context verification", "answer": "..."}';
         if (taskHint === 'reorder') {
-            instruction = `Task: Reorder ALL ${cleanOpts.length} given word/phrase blocks into ONE grammatically correct English sentence.\nBlocks: ${cleanOpts.join(' | ')}\nRules: Use ALL ${cleanOpts.length} blocks verbatim; do NOT add, drop, or paraphrase any word.`;
+            instruction = `Task: Reorder ALL ${cleanOpts.length} numbered word/phrase blocks below into ONE 100% grammatically natural English sentence.\nNumbered blocks:\n${cleanOpts.map((b, i) => `${i}: ${b}`).join('\n')}\nRules:\n- You MUST use EVERY index from 0 to ${cleanOpts.length - 1} EXACTLY ONCE.\n- Do NOT add, drop, split, or paraphrase any word.\n- Verify punctuation (period/question mark at the end) and capitalization (capital letter at start).`;
+            jsonSpec = `{"reason": "short grammar check", "order": [0, 1, ...], "answer": "full exact sentence"}`;
         } else if (taskHint === 'pairs') {
-            instruction = `Task: Match ALL ${cleanOpts.length} cards below into ${Math.floor(cleanOpts.length / 2)} exact pairs.\nCards:\n${cleanOpts.map((c, i) => `${i}: ${c}`).join('\n')}\nRules: Return ONLY raw JSON {"answer": [["card1", "card2"], ...]} with exact card texts.`;
+            instruction = `Task: Match ALL ${cleanOpts.length} numbered cards below into ${Math.floor(cleanOpts.length / 2)} exact pairs.\nCards:\n${cleanOpts.map((c, i) => `${i}: ${c}`).join('\n')}\nRules: Every index 0..${cleanOpts.length - 1} must appear once. Return both index pairs and exact card text pairs.`;
+            jsonSpec = `{"pairs": [[0, 3], [1, 2]], "answer": [["cardA", "cardB"], ...]}`;
         } else if (taskHint === 'blank' && mediaOpts?.maxInput > 0) {
-            instruction = `Task: Fill the missing letter(s) represented by underscores ("_").\nRequired character length: EXACTLY ${mediaOpts.maxInput} character(s).\nIf the whole word is underscores (e.g. ____), return the full ${mediaOpts.maxInput}-letter English word; if partial letters exist (e.g. t_m_rrow), return ONLY the ${mediaOpts.maxInput} missing letter(s) in order.`;
+            instruction = `Task: Fill the missing letter(s) represented by underscores ("_") in this Vietnamese IOE English question.\nRequired character length: EXACTLY ${mediaOpts.maxInput} character(s).\n- First determine the complete English word ("fullWord") that fits the sentence/audio/image context.\n- If the whole word is underscores (e.g. _____ with ${mediaOpts.maxInput} underscores), "answer" is the full ${mediaOpts.maxInput}-letter word.\n- If partial letters are already given (e.g. sc__ol or t_m_rrow), "answer" MUST contain ONLY the ${mediaOpts.maxInput} missing letter(s) in order.`;
+            jsonSpec = `{"reason": "brief context check", "fullWord": "complete word", "answer": "exact ${mediaOpts.maxInput} chars"}`;
         } else if (isTrueFalse) {
-            instruction = `Task: Decide whether the statement is True or False (use the Listening Audio or Audio Transcript if provided, otherwise verify the factual/grammar statement).\nRules: Answer MUST be strictly "True" or "False". NEVER repeat the statement sentence.`;
+            instruction = `Task: Decide whether the statement is True or False (use the Listening Audio, Audio Transcript, Image, or Passage if provided; otherwise verify carefully).\nRules: "answer" MUST be strictly "True" or "False". NEVER repeat the statement sentence.`;
+            jsonSpec = `{"reason": "brief evidence from audio/passage", "answer": "True"}`;
+        } else if (cleanOpts.length > 0) {
+            instruction = `Solve this Vietnamese Olympic English (IOE) multiple-choice question with 100% accuracy.${emphasisHint}\nAnalyze carefully in "reason" BEFORE choosing the winning option.\nReturn the exact 0-based "index" AND exact verbatim option text in "answer" (without A./B./C./D. prefix).`;
+            jsonSpec = `{"reason": "short step-by-step check", "index": 0, "answer": "exact option text"}`;
         } else {
-            instruction = `Solve this Vietnamese Olympic English (IOE) question accurately.\nIf multiple choice, return the exact winning option text (NOT just letter A/B/C/D if text is shown).\nIf fill in the blank, return ONLY the missing word or phrase.\nIf word reordering, return ONLY the full reordered English sentence.`;
+            instruction = `Solve this Vietnamese Olympic English (IOE) question with 100% accuracy.${emphasisHint}\nIf fill in the blank, return ONLY the missing word or phrase (do NOT repeat the full sentence).\nIf word reordering, return ONLY the full reordered English sentence.`;
         }
 
-        const prompt = `${instruction}\nReturn ONLY raw JSON: {"answer": "..."} with NO markdown.\nQuestion: ${qText}${audioTranscriptNote}${optsText}${wrongNote}`;
+        const prompt = `${instruction}\nReturn ONLY valid raw JSON matching ${jsonSpec} with NO markdown fences.\nQuestion: ${qText}${audioTranscriptNote}${optsText}${wrongNote}`;
 
         try {
-            const raw = await callAiRaw(prompt, inlineParts);
+            const raw = await callAiRaw(prompt, inlineParts, imageDataUrls);
             if (!raw) return null;
-            const m = /\{[\s\S]*"answer"[\s\S]*\}/.exec(raw);
+            const parsed = extractJsonPayload(raw);
             let extracted = '';
-            if (m) {
-                try {
-                    const parsed = JSON.parse(m[0]);
-                    const v = parsed.answer;
-                    extracted = Array.isArray(v) ? JSON.stringify(v) : String(v || '').trim();
-                } catch (e) {}
+            let aiReason = '';
+            let aiOrder = null;
+            let aiPairs = null;
+            let aiIndex = null;
+            let aiFullWord = '';
+
+            if (parsed) {
+                aiReason = typeof parsed.reason === 'string' ? parsed.reason.trim() : '';
+                if (typeof parsed.index === 'number' && Number.isInteger(parsed.index)) aiIndex = parsed.index;
+                if (typeof parsed.fullWord === 'string') aiFullWord = parsed.fullWord.trim();
+                if (Array.isArray(parsed.order)) aiOrder = parsed.order;
+                if (Array.isArray(parsed.pairs)) aiPairs = parsed.pairs;
+                const v = parsed.answer;
+                extracted = Array.isArray(v) ? JSON.stringify(v) : String(v || '').trim();
             }
             if (!extracted) {
-                extracted = raw.replace(/```json|```/gi, '').replace(/^[\s"'{}]+|[\s"'{}]+$/g, '').trim();
+                extracted = stripReasoningTags(raw).replace(/```json|```/gi, '').replace(/^[\s"'{}]+|[\s"'{}]+$/g, '').trim();
             }
-            return (taskHint === 'reorder' || taskHint === 'pairs') ? extracted : resolveOptionAnswer(extracted, cleanOpts);
+
+            if (taskHint === 'reorder') {
+                // Validate full permutation order array if provided
+                if (Array.isArray(aiOrder) && aiOrder.length === cleanOpts.length) {
+                    const uniq = new Set(aiOrder.map(Number));
+                    const validPerm = uniq.size === cleanOpts.length && [...uniq].every(n => Number.isInteger(n) && n >= 0 && n < cleanOpts.length);
+                    if (validPerm) {
+                        const orderedSentence = aiOrder.map(i => cleanOpts[Number(i)]).join(' ').replace(/\s+([.,!?;:])/g, '$1');
+                        return { answer: orderedSentence, order: aiOrder.map(Number), reason: aiReason };
+                    }
+                }
+                return { answer: extracted, order: null, reason: aiReason };
+            }
+
+            if (taskHint === 'pairs') {
+                if (Array.isArray(aiPairs) && aiPairs.length > 0 && Array.isArray(aiPairs[0]) && typeof aiPairs[0][0] === 'number') {
+                    const textPairs = aiPairs
+                        .filter(p => Array.isArray(p) && p.length >= 2 && cleanOpts[p[0]] && cleanOpts[p[1]])
+                        .map(p => [cleanOpts[p[0]], cleanOpts[p[1]]]);
+                    if (textPairs.length > 0) {
+                        return { answer: JSON.stringify(textPairs), pairs: aiPairs, reason: aiReason };
+                    }
+                }
+                return { answer: extracted, pairs: aiPairs, reason: aiReason };
+            }
+
+            if (taskHint === 'blank' && mediaOpts?.maxInput > 0) {
+                const fixedBlank = extractMissingLetters(qText, extracted, mediaOpts.maxInput, aiFullWord);
+                return { answer: fixedBlank, reason: aiReason };
+            }
+
+            const finalAns = resolveOptionAnswer(extracted, cleanOpts, aiIndex);
+            return { answer: finalAns, index: aiIndex, reason: aiReason };
         } catch (err) {
             lastAiError = err?.message || String(err);
             return null;
@@ -594,39 +853,73 @@
         { pattern: /capable\s+(?:\(\d+\)|_{2,}|\.{3,})/i, word: 'of' }
     ];
 
+    function matchClozeOption(word, options) {
+        if (!word) return '';
+        const clean = String(word).trim();
+        if (!Array.isArray(options) || options.length === 0) return clean;
+        const cleanOpts = options.map(o => stripOptionPrefix(o)).filter(Boolean);
+        // Letter A/B/C/D
+        if (/^[A-Da-d]\.?$/.test(clean)) {
+            const idx = clean[0].toUpperCase().charCodeAt(0) - 65;
+            if (cleanOpts[idx]) return cleanOpts[idx];
+        }
+        const stripped = stripOptionPrefix(clean);
+        const exact = cleanOpts.find(o => o.toLowerCase() === stripped.toLowerCase());
+        if (exact) return exact;
+        const wb = cleanOpts.find(o => stripped.toLowerCase().includes(o.toLowerCase()) || o.toLowerCase().includes(stripped.toLowerCase()));
+        return wb || stripped;
+    }
+
     async function solveClozeWithAi(passageText, rows = []) {
         const apiKey = (IOE.featureConfigs?.apiKey || '').trim();
         if (!apiKey) return null;
 
-        const rowsFormatted = rows.map(r => {
-            const optsStr = Array.isArray(r.options) && r.options.length
-                ? r.options.map((o, idx) => `${String.fromCharCode(65 + idx)}. ${stripOptionPrefix(o)}`).join(' | ')
-                : '';
-            return `Blank (${r.index || r.rowNumber}): ${optsStr}`;
-        }).filter(Boolean).join('\n');
+        async function queryRows(targetRows) {
+            const rowsFormatted = targetRows.map(r => {
+                const optsStr = Array.isArray(r.options) && r.options.length
+                    ? r.options.map((o, idx) => `${String.fromCharCode(65 + idx)}. ${stripOptionPrefix(o)}`).join(' | ')
+                    : '(fill in the exact missing word)';
+                return `Blank (${r.index || r.rowNumber}): ${optsStr}`;
+            }).filter(Boolean).join('\n');
 
-        const prompt = `You are an expert English teacher solving a Vietnamese Olympic English (IOE) Cloze Test.\nPassage:\n${passageText}\n\n${rowsFormatted ? `Candidate choices:\n${rowsFormatted}\n` : ''}Choose the exact grammatically and contextually right word for every numbered blank.\nReturn ONLY raw JSON object mapping blank string number to chosen exact word, e.g. {"1":"word1","2":"word2"}.`;
+            const prompt = `You are an expert English teacher solving a Vietnamese Olympic English (IOE) Cloze Test with 100% accuracy.\nPassage:\n${passageText}\n\n${rowsFormatted ? `Candidate choices:\n${rowsFormatted}\n` : ''}Rules:\n- Check grammar, tense, collocations, prepositions, and sentence meaning carefully for EVERY numbered blank.\n- When candidate choices are listed, choose ONLY from the listed choices verbatim (no A./B./C./D. prefix).\nReturn ONLY raw JSON object mapping blank string number to chosen exact word, e.g. {"1":"word1","2":"word2"}.`;
 
-        try {
-            const raw = await callAiRaw(prompt);
-            if (!raw) return null;
-            const m = /\{[\s\S]*\}/.exec(raw);
-            if (!m) return null;
-            const parsed = JSON.parse(m[0]);
-            const result = {};
-            for (const [k, v] of Object.entries(parsed)) {
-                let word = String(v).trim();
-                const r = rows.find(row => String(row.index || row.rowNumber) === String(k));
-                if (r && Array.isArray(r.options) && /^[A-Da-d]\.?$/.test(word)) {
-                    const idx = word[0].toUpperCase().charCodeAt(0) - 65;
-                    if (r.options[idx]) word = stripOptionPrefix(r.options[idx]);
+            try {
+                const raw = await callAiRaw(prompt);
+                if (!raw) return {};
+                const parsed = extractJsonPayload(raw);
+                if (!parsed) return {};
+                const result = {};
+                for (const [k, v] of Object.entries(parsed)) {
+                    if (!/^\d+$/.test(String(k).trim())) continue;
+                    const r = targetRows.find(row => String(row.index || row.rowNumber) === String(k).trim());
+                    const matched = matchClozeOption(v, r?.options || []);
+                    if (isValidClozeWord(matched)) result[String(k).trim()] = matched;
                 }
-                result[String(k)] = word;
+                return result;
+            } catch (e) {
+                return {};
             }
-            return result;
-        } catch (e) {
-            return null;
         }
+
+        const firstPass = await queryRows(rows);
+        if (rows.length > 0) {
+            const missingRows = rows.filter(r => !firstPass[String(r.index || r.rowNumber)]);
+            if (missingRows.length > 0 && missingRows.length < rows.length) {
+                const retryPass = await queryRows(missingRows);
+                Object.assign(firstPass, retryPass);
+            }
+        }
+        return Object.keys(firstPass).length > 0 ? firstPass : null;
+    }
+
+    function extractBlankWindow(passageText, blankNum) {
+        const rx = new RegExp(`\\(\\s*${blankNum}\\s*\\)`, 'g');
+        const m = rx.exec(passageText);
+        if (!m) return '';
+        const start = Math.max(0, m.index - 45);
+        const end = Math.min(passageText.length, m.index + m[0].length + 45);
+        return passageText.slice(start, end);
     }
 
     async function solveClozePassage(passageText, rows = []) {
@@ -643,6 +936,10 @@
         try { scanCocosMemoryForAnswers(); } catch (e) {}
 
         const outAnswers = {};
+        const detectedBlanks = [...passageText.matchAll(/\(\s*(\d{1,2})\s*\)/g)].map(m => parseInt(m[1], 10));
+        const expectedBlankCount = rows.length > 0
+            ? rows.length
+            : (detectedBlanks.length > 0 ? Math.max(...detectedBlanks) : 6);
 
         // 1. Tier 0 captured system Cloze answers
         const validSystemAnswers = {};
@@ -652,16 +949,16 @@
             }
         }
 
-        if (Object.keys(validSystemAnswers).length >= (rows.length || 6)) {
+        if (Object.keys(validSystemAnswers).length >= expectedBlankCount) {
             if (rows.length === 0) {
                 Object.assign(outAnswers, validSystemAnswers);
             } else {
                 for (const r of rows) {
-                    const idxStr = String(r.index);
-                    if (validSystemAnswers[idxStr]) outAnswers[idxStr] = validSystemAnswers[idxStr];
+                    const idxStr = String(r.index || r.rowNumber);
+                    if (validSystemAnswers[idxStr]) outAnswers[idxStr] = matchClozeOption(validSystemAnswers[idxStr], r.options || []);
                 }
             }
-            if (Object.keys(outAnswers).length >= (rows.length || 6)) {
+            if (Object.keys(outAnswers).length >= expectedBlankCount) {
                 const validEntries = Object.entries(outAnswers)
                     .filter(([, v]) => isValidClozeWord(v))
                     .sort((a, b) => parseInt(a[0], 10) - parseInt(b[0], 10));
@@ -715,13 +1012,17 @@
             }
         }
 
-        // 3. Collocation CAS Matching
+        // 3. Collocation CAS Matching (strictly scoped to the local window around blank (rowIdx))
         for (const row of rows) {
-            const rowIdx = String(row.index || '');
-            if (outAnswers[rowIdx]) continue;
+            const rowIdx = String(row.index || row.rowNumber || '');
+            if (!rowIdx || outAnswers[rowIdx]) continue;
+            const localWin = extractBlankWindow(passageText, rowIdx);
+            if (!localWin) continue;
             const opts = (row.options || []).map(o => stripOptionPrefix(o));
             for (const col of COMMON_COLLOCATIONS) {
-                if (col.pattern.test(passageText)) {
+                const scopedSrc = col.pattern.source.replace(/\\\(\\d\+\\\)/g, `\\(\\s*${rowIdx}\\s*\\)`);
+                const scopedRx = new RegExp(scopedSrc, 'i');
+                if (scopedRx.test(localWin)) {
                     const matchedOpt = opts.find(o => o.toLowerCase() === col.word.toLowerCase());
                     if (matchedOpt) { outAnswers[rowIdx] = matchedOpt; break; }
                 }
@@ -744,8 +1045,9 @@
             }
         }
 
-        // 4. AI Solver
-        const aiResult = await solveClozeWithAi(passageText, rows);
+        // 4. AI Solver (fills all remaining blanks)
+        const pendingRows = rows.length > 0 ? rows.filter(r => !outAnswers[String(r.index || r.rowNumber)]) : rows;
+        const aiResult = await solveClozeWithAi(passageText, pendingRows.length > 0 ? pendingRows : rows);
         if (aiResult && typeof aiResult === 'object') {
             for (const [k, v] of Object.entries(aiResult)) {
                 if (!outAnswers[k] && isValidClozeWord(v)) outAnswers[k] = v;
@@ -769,6 +1071,29 @@
     }
 
     /* ================= 5. SOLVE ORCHESTRATOR ================= */
+    const GENERIC_PROMPT_RX = /^(choose the (best|correct) (answer|option|word|sentence)|fill in the blank|listen and (choose|answer|tick|write)|read and (choose|answer)|true or false|rearrange|reorder|arrange the words|match the pairs|complete the (word|sentence))$/i;
+
+    function tokenizeForBag(s) {
+        return String(s || '').toLowerCase()
+            .replace(/[\u2018\u2019`]/g, "'")
+            .replace(/[^a-z0-9'\s]/g, ' ')
+            .split(/\s+/)
+            .filter(Boolean)
+            .sort()
+            .join('|');
+    }
+
+    function findTier0ReorderMatch(words = []) {
+        if (!Array.isArray(words) || words.length < 2) return null;
+        const targetBag = tokenizeForBag(words.join(' '));
+        if (!targetBag || targetBag.length < 4) return null;
+        for (const [, v] of IOE.state.correctAnswers.entries()) {
+            if (typeof v !== 'string' || v.length < 4) continue;
+            if (tokenizeForBag(v) === targetBag) return v;
+        }
+        return null;
+    }
+
     async function solveQuestion(qId, qText, options = [], taskHint = '', mediaOpts = null) {
         if (!checkLicensed()) {
             IOE.license?.showLicenseModal?.('Vui lòng kích hoạt Key YANZ-IOE trước khi giải bài!');
@@ -776,17 +1101,20 @@
         }
         if (!qText && !qId) return null;
 
-        // Tier 0: Lookup in packet/RAM ground truth (check ID + exact normalized question stem + substring match)
+        // Tier 0: Lookup in packet/RAM ground truth (ID -> exact stem -> safe substring -> reorder word-bag)
         let tier0Ans = null;
         if (qId && IOE.state.correctAnswers.has(String(qId))) {
             tier0Ans = IOE.state.correctAnswers.get(String(qId));
-        } else if (qText) {
+        } else if (taskHint === 'reorder' && Array.isArray(options) && options.length >= 2) {
+            tier0Ans = findTier0ReorderMatch(options);
+        }
+        if (!tier0Ans && qText) {
             const normStem = normalizeKeyStr(qText);
             if (IOE.state.correctAnswers.has(normStem)) {
                 tier0Ans = IOE.state.correctAnswers.get(normStem);
-            } else {
+            } else if (normStem.length >= 16 && !GENERIC_PROMPT_RX.test(normStem)) {
                 for (const [k, v] of IOE.state.correctAnswers.entries()) {
-                    if (k.length >= 12 && (normStem.includes(k) || k.includes(normStem))) {
+                    if (k.length >= 16 && !GENERIC_PROMPT_RX.test(k) && (normStem.includes(k) || k.includes(normStem))) {
                         tier0Ans = v;
                         break;
                     }
@@ -795,7 +1123,10 @@
         }
 
         if (tier0Ans && !isAnswerWrong(qId, tier0Ans)) {
-            const resolved = resolveOptionAnswer(tier0Ans, options);
+            let resolved = taskHint === 'reorder' ? String(tier0Ans).trim() : resolveOptionAnswer(tier0Ans, options);
+            if (taskHint === 'blank' && mediaOpts?.maxInput > 0) {
+                resolved = extractMissingLetters(qText, resolved, mediaOpts.maxInput, resolved);
+            }
             const thinking = generate0msThinking(qText, resolved, 'Tier 0 (Key Gốc)');
             const meta = { qId, qText, answer: resolved, tier: 'Tier 0 (Key Gốc)', thinking };
             IOE.state.solvedMeta.set(qId || normKey(qText), meta);
@@ -804,8 +1135,8 @@
         }
 
         // Tier 1: Local English CAS
-        if (taskHint !== 'reorder') {
-            const cas = solveLocalEnglish(qText, options);
+        if (taskHint !== 'reorder' && taskHint !== 'pairs') {
+            const cas = solveLocalEnglish(qText, options, mediaOpts);
             if (cas && !isAnswerWrong(qId, cas.answer)) {
                 const resolved = resolveOptionAnswer(cas.answer, options);
                 const thinking = generate0msThinking(qText, resolved, cas.tier);
@@ -824,10 +1155,22 @@
         }
 
         IOE.toast('🔍 Đang giải câu hỏi...', 1000);
-        const aiAns = await solveWithAi(qId, qText, options, taskHint, mediaOpts);
+        const aiObj = await solveWithAi(qId, qText, options, taskHint, mediaOpts);
+        const aiAns = aiObj?.answer || '';
         if (aiAns && !isAnswerWrong(qId, aiAns)) {
-            const thinking = generate0msThinking(qText, aiAns, 'Tier 2 (AI)');
-            const meta = { qId, qText, answer: aiAns, tier: 'Tier 2 (AI)', thinking };
+            const thinking = aiObj.reason
+                ? `🧠 [AI Phân Tích]:\n• ${aiObj.reason}\n➔ Đáp án: ${aiAns}`
+                : generate0msThinking(qText, aiAns, 'Tier 2 (AI)');
+            const meta = {
+                qId,
+                qText,
+                answer: aiAns,
+                order: aiObj.order || null,
+                pairs: aiObj.pairs || null,
+                index: typeof aiObj.index === 'number' ? aiObj.index : null,
+                tier: 'Tier 2 (AI)',
+                thinking
+            };
             IOE.state.solvedMeta.set(qId || normKey(qText), meta);
             IOE.events.emit('questionSolved', meta);
             return meta;
@@ -852,15 +1195,15 @@
         if (typeof val !== 'string' || val.length < 16 || val.length > 500000) return null;
         const t = val.trim();
         if (t.startsWith('{') || t.startsWith('[')) {
-            try { return JSON.parse(t); } catch (e) { return null; }
+            try { return origJsonParse(t); } catch (e) { return null; }
         }
-        if (/^eyJ[A-Za-z0-9+/=_-]+$/.test(t)) {
+        if (/^(?:eyJ|W3s)[A-Za-z0-9+/=_-]+$/.test(t)) {
             try {
                 const norm = t.replace(/-/g, '+').replace(/_/g, '/');
                 const bin = atob(norm);
                 const bytes = Uint8Array.from(bin, c => c.charCodeAt(0));
                 const txt = new TextDecoder().decode(bytes);
-                return JSON.parse(txt);
+                return origJsonParse(txt);
             } catch (e) { return null; }
         }
         return null;
@@ -880,15 +1223,31 @@
         return '';
     }
 
-    function storeQuestionAnswer(qObj, fallbackId) {
+    function isLikelyDistractorOption(qObj) {
         if (!qObj || typeof qObj !== 'object') return false;
+        if (qObj.isTrue === false || qObj.IsTrue === false || qObj.isCorrect === false || qObj.IsCorrect === false || qObj.isRight === false) return true;
+        if (qObj.questIdx !== undefined && qObj.tans === undefined && qObj.Tans === undefined && !qObj.isTrue) return true;
+        return false;
+    }
+
+    function isInternalOrLlmPayload(obj) {
+        if (!obj || typeof obj !== 'object') return false;
+        if (obj.ed_sig || (obj.savedAt && obj.features) || Array.isArray(obj.candidates) || (Array.isArray(obj.choices) && obj.choices[0]?.message)) return true;
+        return false;
+    }
+
+    function storeQuestionAnswer(qObj, fallbackId, insideOptionsArray = false) {
+        if (!qObj || typeof qObj !== 'object' || isLikelyDistractorOption(qObj) || isInternalOrLlmPayload(qObj)) return false;
         let hit = false;
         const id = qObj.questionId ?? qObj.QuestionId ?? qObj.id ?? qObj.Id ?? qObj.questId ?? fallbackId;
         const contentRaw = qObj.content ?? qObj.Content ?? qObj.questionContent?.content ?? qObj.QuestionText ?? qObj.question ?? qObj.title ?? '';
         const contentClean = typeof contentRaw === 'string' ? contentRaw.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() : '';
 
-        let rawAns = qObj.tans ?? qObj.Tans ?? qObj.trueAns ?? qObj.TrueAns ?? qObj.correctAnswer ?? qObj.CorrectAnswer ?? qObj.TrueAnswer ?? qObj.DapAn ?? qObj.RightAnswer;
-        if ((rawAns === undefined || rawAns === null || rawAns === '') && (typeof qObj.answer === 'string' || typeof qObj.Answer === 'string' || Array.isArray(qObj.answer))) {
+        let rawAns = qObj.tans ?? qObj.Tans ?? qObj.trueAns ?? qObj.TrueAns ?? qObj.trueAnswer ?? qObj.TrueAnswer ?? qObj.correctAnswer ?? qObj.CorrectAnswer ?? qObj.DapAn ?? qObj.RightAnswer;
+        const hasExplicitTruthFlag = (qObj.isTrue === true || qObj.IsTrue === true || qObj.true === 1 || qObj.True === 1 || qObj.isCorrect === true || qObj.IsCorrect === true || qObj.isRight === true || Number(qObj.point ?? qObj.Point ?? 0) > 0);
+        if ((rawAns === undefined || rawAns === null || rawAns === '') && !insideOptionsArray &&
+            (hasExplicitTruthFlag || contentClean.length >= 6) &&
+            (typeof qObj.answer === 'string' || typeof qObj.Answer === 'string' || Array.isArray(qObj.answer))) {
             rawAns = qObj.answer ?? qObj.Answer;
         }
         let strAns = extractAnswerString(rawAns);
@@ -903,7 +1262,7 @@
                 if (txt && txt.trim() !== '______') strAns = txt.trim();
             }
             if (!strAns || strAns.trim() === '______') {
-                const trueOpt = optArr.find(o => o && typeof o === 'object' && (o.isTrue === true || o.IsTrue === true || o.true === 1 || o.True === 1 || o.isCorrect === true || Number(o.point ?? o.Point ?? 0) > 0));
+                const trueOpt = optArr.find(o => o && typeof o === 'object' && (o.isTrue === true || o.IsTrue === true || o.true === 1 || o.True === 1 || o.isCorrect === true || o.IsCorrect === true || o.isRight === true || Number(o.point ?? o.Point ?? 0) > 0));
                 const txt = extractAnswerString(trueOpt);
                 if (txt && txt.trim() !== '______') strAns = txt.trim();
             }
@@ -932,7 +1291,7 @@
             if (!dec) return false;
             data = dec;
         }
-        if (typeof data !== 'object') return false;
+        if (typeof data !== 'object' || isInternalOrLlmPayload(data)) return false;
         if (!IOE.state.clozeAnswers) IOE.state.clozeAnswers = {};
 
         let foundCount = 0;
@@ -940,7 +1299,7 @@
 
         function traverse(obj, depth = 0) {
             if (!obj || typeof obj !== 'object' || depth > 8) return;
-            if (visited.has(obj)) return;
+            if (visited.has(obj) || isInternalOrLlmPayload(obj)) return;
             visited.add(obj);
 
             if (typeof obj.timeAuto === 'number' && obj.timeAuto > 0) {
@@ -949,6 +1308,7 @@
             if (obj.examKey && typeof obj.examKey === 'string' && obj.examKey !== IOE.state.currentExamKey) {
                 IOE.state.currentExamKey = obj.examKey;
                 IOE.state._visitedTabs = new Set();
+                IOE.state._visitedTabNums = new Set();
                 const doingSec = Number(obj.timeDoing || 0);
                 IOE.state.examStartedAt = Date.now() - (doingSec > 0 ? doingSec * 1000 : 0);
             }
@@ -957,7 +1317,7 @@
                 IOE.state.totalExamQuestions = qListRef.length;
             }
 
-            if (storeQuestionAnswer(obj)) foundCount++;
+            if (storeQuestionAnswer(obj, undefined, false)) foundCount++;
 
             // Explicit Cloze-style answear/ans arrays with positions
             for (const key of ['answear', 'ans', 'Ans']) {
@@ -965,9 +1325,9 @@
                 if (Array.isArray(arr) && arr.length > 0) {
                     arr.forEach((a, idx) => {
                         if (a && typeof a === 'object') {
-                            if (storeQuestionAnswer(a, idx + 1)) foundCount++;
+                            if (storeQuestionAnswer(a, idx + 1, true)) foundCount++;
                             const pos = String(a.position || a.Order || (idx + 1));
-                            const val = a.tans || a.Tans || (a.isTrue || Number(a.point || 0) > 0 ? (a.content || a.ans) : null);
+                            const val = a.tans || a.Tans || (a.isTrue || a.IsTrue || a.isCorrect || Number(a.point || 0) > 0 ? (a.content || a.ans) : null);
                             if (val && isValidClozeWord(String(val)) && parseInt(pos, 10) <= 15) {
                                 IOE.state.clozeAnswers[pos] = String(val).trim();
                                 foundCount++;
@@ -982,7 +1342,7 @@
                 const qArr = obj[qKey];
                 if (Array.isArray(qArr)) {
                     qArr.forEach((q, idx) => {
-                        if (storeQuestionAnswer(q, idx + 1)) foundCount++;
+                        if (storeQuestionAnswer(q, idx + 1, false)) foundCount++;
                     });
                 }
             }
@@ -993,7 +1353,7 @@
                 for (const k of Object.keys(obj)) {
                     if (k === 'window' || k === 'document' || k === 'global' || k === 'self' || k === '_parent' || k === 'parent') continue;
                     const v = obj[k];
-                    if (typeof v === 'string' && (v.startsWith('eyJ') || v.startsWith('{'))) {
+                    if (typeof v === 'string' && (v.startsWith('eyJ') || v.startsWith('W3s') || v.startsWith('{'))) {
                         const sub = tryDecodeBase64Json(v);
                         if (sub) traverse(sub, depth + 1);
                     } else if (v && typeof v === 'object') {
@@ -1011,15 +1371,25 @@
         return foundCount > 0;
     }
 
+    function recordAudioUrlIfMedia(u) {
+        try {
+            const s = String(u || '').trim();
+            if (/\.(mp3|wav|ogg|m4a)(\?|$)/i.test(s) && !/(sfx|click|correct|wrong|bgm|music|effect|applause|fail|win|button|hover|pop)/i.test(s)) {
+                IOE.state.lastMediaAudioUrl = resolveAbsoluteMediaUrl(s);
+                IOE.state.lastMediaAudioAt = Date.now();
+            }
+        } catch (e) {}
+    }
+
     if (!win.__YANZIOE_NET_HOOKED__) {
         win.__YANZIOE_NET_HOOKED__ = true;
 
         try {
-            const origJsonParse = JSON.parse;
+            const rawJsonParse = JSON.parse;
             JSON.parse = function (...args) {
-                const res = origJsonParse.apply(this, args);
+                const res = rawJsonParse.apply(this, args);
                 try {
-                    if (res && typeof res === 'object') parsePacket(res);
+                    if (res && typeof res === 'object' && !isInternalOrLlmPayload(res)) parsePacket(res);
                 } catch (e) {}
                 return res;
             };
@@ -1029,6 +1399,7 @@
             const originalFetch = win.fetch;
             if (typeof originalFetch === 'function') {
                 win.fetch = async function (...args) {
+                    try { recordAudioUrlIfMedia(typeof args[0] === 'string' ? args[0] : args[0]?.url); } catch (e) {}
                     const res = await originalFetch.apply(this, args);
                     try {
                         const clone = res.clone();
@@ -1044,6 +1415,7 @@
             const origSend = XMLHttpRequest.prototype.send;
             XMLHttpRequest.prototype.open = function (m, url, ...rest) {
                 this._ioeUrl = url;
+                recordAudioUrlIfMedia(url);
                 return origOpen.apply(this, [m, url, ...rest]);
             };
             XMLHttpRequest.prototype.send = function (...args) {
@@ -1065,9 +1437,25 @@
                 const origRespJson = win.Response.prototype.json;
                 win.Response.prototype.json = async function () {
                     const data = await origRespJson.apply(this, arguments);
-                    try { if (data && typeof data === 'object') parsePacket(data); } catch (e) {}
+                    try { if (data && typeof data === 'object' && !isInternalOrLlmPayload(data)) parsePacket(data); } catch (e) {}
                     return data;
                 };
+            }
+        } catch (e) {}
+
+        try {
+            const mediaProto = win.HTMLMediaElement?.prototype;
+            const srcDesc = mediaProto && Object.getOwnPropertyDescriptor(mediaProto, 'src');
+            if (srcDesc && typeof srcDesc.set === 'function') {
+                Object.defineProperty(mediaProto, 'src', {
+                    configurable: true,
+                    enumerable: srcDesc.enumerable,
+                    get: srcDesc.get,
+                    set(val) {
+                        recordAudioUrlIfMedia(val);
+                        return srcDesc.set.call(this, val);
+                    }
+                });
             }
         } catch (e) {}
     }
@@ -1079,7 +1467,7 @@
         // 1. Cocos __require Modules
         try {
             if (typeof win.__require === 'function') {
-                for (const modName of ['ClientData', 'AppModel', 'GameData', 'ExamModel']) {
+                for (const modName of ['ClientData', 'AppModel', 'GameData', 'ExamModel', 'GameManager', 'DataManager', 'QuestModel']) {
                     try {
                         const m = win.__require(modName);
                         const rootObj = m?.default || m;
@@ -1111,10 +1499,12 @@
                         const comps = node._components || [];
                         for (const comp of comps) {
                             if (!comp) continue;
-                            for (const fld of ['questionModel', 'curQuestion', 'currentQuestion', 'examData', 'question', 'data', 'info']) {
+                            for (const fld of ['questionModel', 'curQuestion', 'currentQuestion', 'examData', 'question', 'data', 'info', 'gameData', 'model']) {
                                 if (comp[fld] && parsePacket(comp[fld])) extracted = true;
                             }
-                            if (Array.isArray(comp.listQuestion) && parsePacket(comp.listQuestion)) extracted = true;
+                            for (const listFld of ['listQuestion', 'listQuest', 'questionArr', 'arrQuest']) {
+                                if (Array.isArray(comp[listFld]) && parsePacket(comp[listFld])) extracted = true;
+                            }
                             if (comp.data && comp.data !== comp && parsePacket(comp.data)) extracted = true;
                         }
                         const children = (typeof node.getChildren === 'function' ? node.getChildren() : node.children) || [];
@@ -1150,6 +1540,9 @@
         parsePacket,
         testAiKey,
         generate0msThinking,
+        preserveEmphasisText,
+        extractMissingLetters,
+        findTier0ReorderMatch,
         recordAdaptiveMistake,
         isAnswerWrong,
         getWrongAnswers

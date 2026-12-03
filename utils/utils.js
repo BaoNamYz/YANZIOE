@@ -4,7 +4,7 @@
 
     /* Authorized host enforcement on live web origins (allows file:// local harness) */
     if (typeof location !== 'undefined' && /^https?:$/i.test(location.protocol || '') &&
-        !/(^|\.)(ioe\.vn|go\.vn|vtc\.vn|vtconline\.vn|goplay\.vn)$/i.test(location.hostname || '')) {
+        !/(^|\.)(ioe\.vn|ioe\.edu\.vn|go\.vn|vtc\.vn|vtconline\.vn|goplay\.vn)$/i.test(location.hostname || '')) {
         return;
     }
 
@@ -79,8 +79,34 @@
             .replace(/'/g, '&#039;');
     }
 
+    function bytesToBase64(bytes) {
+        let bin = '';
+        for (let i = 0; i < bytes.length; i += 8192) {
+            bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+        }
+        return btoa(bin);
+    }
+
+    function buildWhisperFormData(multipartAudioBase64, whisperModel) {
+        const binStr = atob(multipartAudioBase64);
+        const bytes = new Uint8Array(binStr.length);
+        for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+        const fd = new FormData();
+        fd.append('file', new Blob([bytes], { type: 'audio/mpeg' }), 'question.mp3');
+        fd.append('model', whisperModel || 'whisper-large-v3-turbo');
+        fd.append('language', 'en');
+        return fd;
+    }
+
+    function parseResponseHeader(rawHeaders, name) {
+        if (!rawHeaders || typeof rawHeaders !== 'string') return '';
+        const rx = new RegExp(`^${name}\\s*:\\s*(.+)$`, 'im');
+        const m = rx.exec(rawHeaders);
+        return m ? m[1].trim() : '';
+    }
+
     async function requestExternal(url, options = {}) {
-        const { method = 'GET', headers = {}, body = undefined, timeoutMs = 15000, responseType = 'text', multipartAudioBase64 = '', whisperModel = '' } = options;
+        const { method = 'GET', headers = {}, body = undefined, timeoutMs = 18000, responseType = 'text', multipartAudioBase64 = '', whisperModel = '' } = options;
 
         // Channel 1: Extension MV3 Background Bridge (zero CSP/CORS restrictions)
         if (document.documentElement?.dataset?.ioeBridge === '1') {
@@ -108,21 +134,43 @@
             }
         }
 
-        // Channel 2: Tampermonkey GM_xmlhttpRequest (zero CSP/CORS restrictions)
+        // Channel 2: Tampermonkey / Violentmonkey GM_xmlhttpRequest (zero CSP/CORS restrictions)
         const gmXhr = typeof global.GM_xmlhttpRequest === 'function'
             ? global.GM_xmlhttpRequest
             : (typeof win.GM_xmlhttpRequest === 'function' ? win.GM_xmlhttpRequest : null);
         if (gmXhr) {
             return await new Promise((resolve) => {
+                const cleanHeaders = { ...headers };
+                let gmData = body;
+                let gmMethod = method;
+                if (multipartAudioBase64) {
+                    gmData = buildWhisperFormData(multipartAudioBase64, whisperModel);
+                    gmMethod = 'POST';
+                    delete cleanHeaders['Content-Type'];
+                }
                 gmXhr({
-                    method,
+                    method: gmMethod,
                     url,
-                    headers,
-                    data: body,
+                    headers: cleanHeaders,
+                    data: gmData,
                     timeout: timeoutMs,
                     responseType: responseType === 'base64' ? 'arraybuffer' : 'text',
                     onload(r) {
-                        resolve({ ok: r.status >= 200 && r.status < 300, status: r.status, text: r.responseText || '' });
+                        const ok = r.status >= 200 && r.status < 300;
+                        const contentType = parseResponseHeader(r.responseHeaders, 'content-type');
+                        if (responseType === 'base64') {
+                            let b64 = '';
+                            try {
+                                if (r.response instanceof ArrayBuffer) {
+                                    b64 = bytesToBase64(new Uint8Array(r.response));
+                                } else if (r.response && r.response.buffer instanceof ArrayBuffer) {
+                                    b64 = bytesToBase64(new Uint8Array(r.response.buffer));
+                                }
+                            } catch (e) {}
+                            resolve({ ok: ok && !!b64, status: r.status, text: '', base64: b64, contentType: contentType || 'application/octet-stream' });
+                        } else {
+                            resolve({ ok, status: r.status, text: r.responseText || '', base64: '', contentType });
+                        }
                     },
                     onerror(e) { resolve({ ok: false, status: 0, error: e?.statusText || 'GM_xhr error' }); },
                     ontimeout() { resolve({ ok: false, status: 0, error: 'GM_xhr timeout' }); }
@@ -136,28 +184,22 @@
         try {
             const cleanHeaders = { ...headers };
             let fetchBody = body;
+            let fetchMethod = method;
             if (multipartAudioBase64) {
-                const binStr = atob(multipartAudioBase64);
-                const bytes = new Uint8Array(binStr.length);
-                for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
-                const fd = new FormData();
-                fd.append('file', new Blob([bytes], { type: 'audio/mpeg' }), 'question.mp3');
-                fd.append('model', whisperModel || 'whisper-large-v3-turbo');
-                fetchBody = fd;
+                fetchBody = buildWhisperFormData(multipartAudioBase64, whisperModel);
+                fetchMethod = 'POST';
                 delete cleanHeaders['Content-Type'];
             }
-            const r = await ((isLiveOrigin && nativeFetch) ? nativeFetch : fetch)(url, { method, headers: cleanHeaders, body: fetchBody, signal: ctrl.signal });
+            const r = await ((isLiveOrigin && nativeFetch) ? nativeFetch : fetch)(url, { method: fetchMethod, headers: cleanHeaders, body: fetchBody, signal: ctrl.signal });
+            const contentType = r.headers?.get?.('content-type') || '';
             if (responseType === 'base64' && typeof r.arrayBuffer === 'function') {
                 const buf = await r.arrayBuffer();
-                const bytes = new Uint8Array(buf);
-                let bin = '';
-                for (let i = 0; i < bytes.length; i += 8192) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
-                return { ok: r.ok, status: r.status, text: '', base64: btoa(bin), contentType: r.headers?.get?.('content-type') || 'audio/mpeg' };
+                return { ok: r.ok, status: r.status, text: '', base64: bytesToBase64(new Uint8Array(buf)), contentType: contentType || 'audio/mpeg' };
             }
             let text = '';
             if (typeof r.text === 'function') text = await r.text();
             else if (typeof r.json === 'function') text = JSON.stringify(await r.json());
-            return { ok: r.ok, status: r.status, text };
+            return { ok: r.ok, status: r.status, text, base64: '', contentType };
         } catch (err) {
             return { ok: false, status: 0, error: err?.message || String(err) };
         } finally {
@@ -227,7 +269,7 @@
 
     let _devHarnessLicensed = false;
     const ioeState = {
-        version: '1.2.10',
+        version: '1.3.0',
         events,
         toast,
         delay,
@@ -258,6 +300,10 @@
             currentQuestKey: '',
             questStartedAt: Date.now(),
             lastPacingHeartbeat: 0,
+            lastAnsweredQuestKey: '',
+            lastAnsweredAt: 0,
+            lastMediaAudioUrl: '',
+            lastMediaAudioAt: 0,
             questions: new Map(),
             solvedMeta: new Map(),
             correctAnswers: new Map(),

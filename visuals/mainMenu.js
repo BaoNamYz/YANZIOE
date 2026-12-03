@@ -78,8 +78,13 @@
             }
             const keyInp = document.getElementById('yanz-inp-key');
             if (keyInp && IOE.featureConfigs.apiKey) keyInp.value = IOE.featureConfigs.apiKey;
+            if (typeof syncUIWithStateRef === 'function') syncUIWithStateRef();
+            if (isTopFrame()) {
+                broadcastToFrames({ type: 'YANZIOE_CMD', action: 'SYNC_CFG', features: { ...IOE.features }, featureConfigs: { ...IOE.featureConfigs } });
+            }
         } catch (e) {}
     }
+    let syncUIWithStateRef = null;
 
     function saveAllConfigs() {
         try {
@@ -121,6 +126,17 @@
                     if (d.features) Object.assign(IOE.features, d.features);
                     if (d.featureConfigs) Object.assign(IOE.featureConfigs, d.featureConfigs);
                     broadcastToFrames(d);
+                } else if (d.action === 'REQ_CFG' && isTopFrame()) {
+                    broadcastToFrames({ type: 'YANZIOE_CMD', action: 'SYNC_CFG', features: { ...IOE.features }, featureConfigs: { ...IOE.featureConfigs } });
+                } else if (d.action === 'LICENSE_REFRESH') {
+                    broadcastToFrames(d);
+                    if (!isTopFrame()) await IOE.license?.bootstrap?.();
+                } else if (d.action === 'FILL_ANSWER' && d.answer) {
+                    broadcastToFrames(d);
+                    if (!isTopFrame()) {
+                        const okDom = IOE.auto?.fillAnswer ? IOE.auto.fillAnswer(d.answer) : false;
+                        if (!okDom && IOE.canvas?.fillCanvasAnswer) await IOE.canvas.fillCanvasAnswer(d.answer);
+                    }
                 } else if (d.action === 'STEP_ONCE') {
                     broadcastToFrames(d);
                     if (!isTopFrame()) await IOE.auto?.stepOnce?.(true);
@@ -152,6 +168,13 @@
                 try { win.top.postMessage({ type: 'YANZIOE_TELEMETRY', event: 'questionSolved', meta }, '*'); } catch (e) {}
             }
         });
+        if (!isTopFrame()) {
+            const reqCfgFromTop = () => {
+                try { win.top.postMessage({ type: 'YANZIOE_CMD', action: 'REQ_CFG' }, '*'); } catch (e) {}
+            };
+            reqCfgFromTop();
+            IOE.timers?.setTimeout?.(reqCfgFromTop, 1500);
+        }
     }
 
     function createMainMenu() {
@@ -395,6 +418,7 @@
                 if (delayVal) delayVal.innerText = `${(IOE.featureConfigs.autoDelay / 1000).toFixed(1)}s`;
             }
         }
+        syncUIWithStateRef = syncUIWithState;
         syncUIWithState();
 
         const tabs = root.querySelectorAll('.yanz-tab-btn');
@@ -604,7 +628,13 @@
         }
     }
 
-    IOE.events.on('licenseVerified', () => IOE.onBodyReady(createMainMenu));
+    IOE.events.on('licenseVerified', () => {
+        if (isTopFrame()) {
+            broadcastToFrames({ type: 'YANZIOE_CMD', action: 'LICENSE_REFRESH' });
+            broadcastToFrames({ type: 'YANZIOE_CMD', action: 'SYNC_CFG', features: { ...IOE.features }, featureConfigs: { ...IOE.featureConfigs } });
+        }
+        IOE.onBodyReady(createMainMenu);
+    });
     if (IOE.license?.verifySeal?.('93e7d590b85d867a')) {
         IOE.onBodyReady(createMainMenu);
     }

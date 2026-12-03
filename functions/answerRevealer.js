@@ -91,10 +91,18 @@
             ${safeThink ? `<div id="yanzioe-think-panel" style="display:none;width:100%;margin-top:4px;padding:8px 10px;background:rgba(15,23,42,0.92);border:1px solid rgba(99,102,241,0.45);border-radius:6px;font-size:11.5px;line-height:1.5;color:#e2e8f0;white-space:pre-wrap;word-break:break-word;max-height:160px;overflow-y:auto;">${safeThink}</div>` : ''}
         `;
 
-        document.getElementById('yanzioe-fill-btn')?.addEventListener('click', () => {
-            const okDom = IOE.auto?.fillAnswer ? IOE.auto.fillAnswer(meta.answer) : false;
-            if (!okDom && IOE.canvas?.typeIntoCanvas) {
-                IOE.canvas.typeIntoCanvas(meta.answer);
+        document.getElementById('yanzioe-fill-btn')?.addEventListener('click', async () => {
+            const okDom = IOE.auto?.fillAnswer ? IOE.auto.fillAnswer(meta.answer, null, meta) : false;
+            if (!okDom) {
+                const okCanvas = IOE.canvas?.fillCanvasAnswer ? await IOE.canvas.fillCanvasAnswer(meta.answer) : false;
+                if (!okCanvas && IOE.canvas?.typeIntoCanvas) {
+                    IOE.canvas.typeIntoCanvas(meta.answer);
+                }
+                try {
+                    document.querySelectorAll('iframe').forEach(f => {
+                        try { f.contentWindow?.postMessage({ type: 'YANZIOE_CMD', action: 'FILL_ANSWER', answer: meta.answer }, '*'); } catch (e) {}
+                    });
+                } catch (e) {}
             }
         });
 

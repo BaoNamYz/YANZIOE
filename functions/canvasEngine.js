@@ -66,6 +66,8 @@
             if (typeof node.opacity === 'number' && node.opacity <= 8) return false;
             if (typeof node.getOpacity === 'function' && node.getOpacity() <= 8) return false;
             if (node._uiProps && typeof node._uiProps.localOpacity === 'number' && node._uiProps.localOpacity <= 0.03) return false;
+            const uiOp = findComp(node, win.cc?.UIOpacity, 'cc.UIOpacity');
+            if (uiOp && typeof uiOp.opacity === 'number' && uiOp.opacity <= 8) return false;
         } catch (e) {}
         return true;
     }
@@ -88,7 +90,7 @@
         return null;
     }
 
-    function getNodeText(node) {
+    function getNodeRawText(node) {
         if (!node) return '';
         try {
             if (typeof node.getString === 'function') {
@@ -111,13 +113,13 @@
                 if (!comp && cc.EditBox) comp = node.getComponent(cc.EditBox);
                 if (!comp) comp = node.getComponent('cc.Label') || node.getComponent('cc.RichText');
                 const s = comp?.string ?? comp?.text;
-                if (s && typeof s === 'string') return s.replace(/<[^>]+>/g, '').trim();
+                if (s && typeof s === 'string') return s.trim();
             }
             if (Array.isArray(node._components)) {
                 for (const comp of node._components) {
                     const s = comp?.string ?? comp?._string ?? comp?.text ?? comp?.btnTxt ?? comp?.btnContent;
                     if (s && typeof s === 'string' && s.trim()) {
-                        return s.replace(/<[^>]+>/g, '').trim();
+                        return s.trim();
                     }
                 }
             }
@@ -125,6 +127,11 @@
             if (node.string && typeof node.string === 'string') return node.string.trim();
         } catch (e) {}
         return '';
+    }
+
+    function getNodeText(node) {
+        const raw = getNodeRawText(node);
+        return raw ? raw.replace(/<[^>]+>/g, '').trim() : '';
     }
 
     function getNodeWorldPos(node) {
@@ -136,6 +143,8 @@
                 pos = node.convertToWorldSpaceAR(origin);
             } else if (typeof node.convertToWorldSpace === 'function') {
                 pos = node.convertToWorldSpace(origin);
+            } else if (node.worldPosition && typeof node.worldPosition.x === 'number') {
+                pos = { x: node.worldPosition.x, y: node.worldPosition.y };
             }
         } catch (e) {}
         return pos;
@@ -310,6 +319,7 @@
                 return true;
             }
 
+            let usedTouchEnded = false;
             if (!btnComp) {
                 btnComp = findComp(node, cc?.Button, 'cc.Button');
                 if (btnComp && btnComp.interactable !== false) {
@@ -329,7 +339,7 @@
                         }
                     }
                     if (!firedClickEvents && typeof btnComp._onTouchEnded === 'function') {
-                        try { btnComp._onTouchEnded(mockEvent); firedClickEvents = true; } catch (e) {}
+                        try { btnComp._onTouchEnded(mockEvent); firedClickEvents = true; usedTouchEnded = true; } catch (e) {}
                     }
                     btnComp._pressed = false;
                 }
@@ -362,7 +372,7 @@
                     const clientY = rect.bottom - (worldPos.y * scaleY);
                     dispatchCanvasClick(canvas, clientX, clientY);
                 }
-            } else if (typeof node.emit === 'function') {
+            } else if (!usedTouchEnded && typeof node.emit === 'function') {
                 node.emit('click', btnComp || mockEvent);
             }
             return true;
@@ -594,11 +604,42 @@
             const canvas = getCanvasEl();
             if (canvas) canvas.dispatchEvent(new WheelEvent('wheel', { deltaY: 800, clientX: 400, clientY: 400, bubbles: true }));
             await IOE.delay?.(320);
+
+            // Solve any newly visible rows that weren't in initialRows
+            const scrolledRows = extractRowsFromScene();
+            const missingAfterScroll = scrolledRows
+                .filter(r => !fullAnswers[r.rowNumber] && !fullAnswers[String(r.rowNumber)])
+                .map(r => ({
+                    index: r.rowNumber,
+                    rowNumber: r.rowNumber,
+                    options: r.buttons.map(b => stripOptPrefix(b.text)).filter(Boolean)
+                }));
+            if (missingAfterScroll.length > 0) {
+                const extraAns = await IOE.question?.solveClozePassage(passageText, missingAfterScroll);
+                if (extraAns && typeof extraAns === 'object') {
+                    Object.assign(fullAnswers, extraAns);
+                }
+            }
             await solveVisibleRows();
         }
 
+        const totalFilledNow = clickedRowNumbers.size;
         if (filledCount > 0) {
             IOE.toast(`🎉 Đã điền ${filledCount}/${totalBlanks} đáp án Cloze Test!`, 2400);
+        }
+
+        // Auto-click Submit once all Cloze rows are filled and a Submit button exists
+        const submitNode = gamePlayComp?.btnSubmit?.node || gamePlayComp?.btnSubmit || clozeComp?.btnSubmit?.node || clozeComp?.btnSubmit || null;
+        const clozeSig = passageText.slice(0, 64);
+        if (submitNode && canTraverseNode(submitNode) && (totalFilledNow >= totalBlanks || alreadyAllDone) && IOE.state._lastSubmittedCloze !== clozeSig) {
+            if (IOE.pacing?.isHumanPacingActive?.() && IOE.pacing?.waitUntilMinElapsed) {
+                await IOE.pacing.waitUntilMinElapsed(IOE.pacing.getMinExamSeconds(totalBlanks), 'nộp bài Cloze Test');
+            }
+            IOE.state._lastSubmittedCloze = clozeSig;
+            await IOE.delay?.(260);
+            await clickCocosNode(submitNode);
+            IOE.toast('📨 Đã nộp bài Cloze Test!', 1500);
+            return true;
         }
         return filledCount > 0;
     }
@@ -623,6 +664,9 @@
         try {
             const proto = el.tagName === 'TEXTAREA' ? win.HTMLTextAreaElement?.prototype : win.HTMLInputElement?.prototype;
             const desc = proto && Object.getOwnPropertyDescriptor(proto, 'value');
+            if (el._valueTracker && typeof el._valueTracker.setValue === 'function') {
+                el._valueTracker.setValue('');
+            }
             if (desc && typeof desc.set === 'function') desc.set.call(el, value);
             else el.value = value;
             el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -662,17 +706,21 @@
             return true;
         }
 
-        // 2. Fallback Canvas keyboard events
-        const target = getCanvasEl() || win;
+        // 2. Fallback Canvas / Document keyboard events
+        const canvas = getCanvasEl();
+        const targets = canvas ? [canvas, document] : [win];
         for (let i = 0; i < cleanStr.length; i++) {
             const info = keyInfoForChar(cleanStr[i]);
             const keyOpts = { key: info.key, code: info.code, keyCode: info.keyCode, which: info.keyCode, bubbles: true };
-            target.dispatchEvent(new KeyboardEvent('keydown', keyOpts));
-            target.dispatchEvent(new KeyboardEvent('keypress', keyOpts));
-            target.dispatchEvent(new KeyboardEvent('keyup', keyOpts));
+            targets[0].dispatchEvent(new KeyboardEvent('keydown', keyOpts));
+            targets[0].dispatchEvent(new KeyboardEvent('keypress', keyOpts));
+            targets[0].dispatchEvent(new KeyboardEvent('keyup', keyOpts));
+            try { win.cc?.systemEvent?.emit?.('keydown', keyOpts); } catch (e) {}
         }
-        target.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
-        target.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+        const enterOpts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true };
+        targets[0].dispatchEvent(new KeyboardEvent('keydown', enterOpts));
+        targets[0].dispatchEvent(new KeyboardEvent('keyup', enterOpts));
+        try { win.cc?.systemEvent?.emit?.('keydown', enterOpts); } catch (e) {}
         return true;
     }
 
@@ -689,6 +737,8 @@
 
     function inspectIoeGameComponents(scene) {
         let gamePlayComp = null;
+        let fallbackSubmitBtn = null;
+        let nextBtnComp = null;
         let reorderComp = null;
         let matchComp = null;
         let clozeComp = null;
@@ -699,16 +749,25 @@
             seen.add(n);
             for (const c of (n._components || [])) {
                 if (!c) continue;
-                if (!gamePlayComp && (c.btnSubmit || c.quest || typeof c.findQuestModel === 'function')) gamePlayComp = c;
+                if (c.btnSubmit && !fallbackSubmitBtn) fallbackSubmitBtn = c.btnSubmit;
+                if (!nextBtnComp && (c.btnNext || c.btnContinue)) nextBtnComp = c.btnNext || c.btnContinue;
+                if (c.btnSubmit || c.quest || typeof c.findQuestModel === 'function') {
+                    if (!gamePlayComp || (!gamePlayComp.btnSubmit && c.btnSubmit)) gamePlayComp = c;
+                }
                 if (!reorderComp && Array.isArray(c.listText) && (Array.isArray(c.listAnswer) || typeof c._enableClick === 'boolean')) reorderComp = c;
                 if (!matchComp && c.ctnCross && (c.rootGame || c.data?.game?.question)) matchComp = c;
                 if (!clozeComp && c.contentAnswer && c.txtQuestion) clozeComp = c;
-                if (!textComp && c.questionModel && Array.isArray(c.buttons) && c.node?.activeInHierarchy !== false) textComp = c;
+                if (c.questionModel && Array.isArray(c.buttons) && c.node?.activeInHierarchy !== false && c.enabled !== false) {
+                    if (!textComp || (textComp.canClick === false && c.canClick !== false)) textComp = c;
+                }
             }
             const ch = (typeof n.getChildren === 'function' ? n.getChildren() : n.children) || [];
             for (const x of ch) walk(x, d + 1);
         })(scene, 0);
-        return { gamePlayComp, reorderComp, matchComp, clozeComp, textComp };
+        if (gamePlayComp && !gamePlayComp.btnSubmit && fallbackSubmitBtn) {
+            gamePlayComp = Object.assign(Object.create(Object.getPrototypeOf(gamePlayComp)), gamePlayComp, { btnSubmit: fallbackSubmitBtn });
+        }
+        return { gamePlayComp, reorderComp, matchComp, clozeComp, textComp, nextBtnComp };
     }
 
     async function solveCocosMatchingPairs(scene) {
@@ -741,9 +800,29 @@
             const usedNodes = new WeakSet();
             const qList = matchComp.data?.game?.question || [];
 
-            // Tier 0 (RAM / ClientData.AppModel exact pairs - supports text, IPA & image cards!)
-            if (qList.length > 0 || typeof rootGame?.findQuestModel === 'function') {
-                const leftCards = cardNodes.filter(n => n.dataAnswer && (n.dataAnswer.content?.content || (typeof n.dataAnswer.content === 'string' && !n.dataAnswer.ans)));
+            // Tier 0A: Direct matching ID / questId on card pairs (works for text, IPA, image & audio cards!)
+            const idBuckets = new Map();
+            for (const n of cardNodes) {
+                const cid = n.dataAnswer?.id ?? n.dataAnswer?.questId ?? n.dataAnswer?.questionId;
+                if (cid !== undefined && cid !== null && String(cid) !== '') {
+                    const k = String(cid);
+                    if (!idBuckets.has(k)) idBuckets.set(k, []);
+                    idBuckets.get(k).push(n);
+                }
+            }
+            for (const [k, pairNodes] of idBuckets.entries()) {
+                if (pairNodes.length === 2 && !usedNodes.has(pairNodes[0]) && !usedNodes.has(pairNodes[1])) {
+                    usedNodes.add(pairNodes[0]);
+                    usedNodes.add(pairNodes[1]);
+                    const l1 = String(pairNodes[0].dataAnswer?.content?.content ?? pairNodes[0].dataAnswer?.content ?? pairNodes[0].dataAnswer?.ans ?? k).trim();
+                    const l2 = String(pairNodes[1].dataAnswer?.ans ?? pairNodes[1].dataAnswer?.content?.content ?? pairNodes[1].dataAnswer?.content ?? k).trim();
+                    pairsToClick.push([pairNodes[0], pairNodes[1], `${l1} ↔ ${l2}`]);
+                }
+            }
+
+            // Tier 0B (RAM / ClientData.AppModel exact pairs - supports text, IPA & image cards!)
+            if (pairsToClick.length === 0 && (qList.length > 0 || typeof rootGame?.findQuestModel === 'function')) {
+                const leftCards = cardNodes.filter(n => n.dataAnswer && (n.dataAnswer.content?.content || (typeof n.dataAnswer.content === 'string' && typeof n.dataAnswer.ans !== 'string')));
                 for (const leftNode of leftCards) {
                     if (usedNodes.has(leftNode)) continue;
                     const i = String(leftNode.dataAnswer?.content?.content ?? leftNode.dataAnswer?.content ?? '').trim();
@@ -773,24 +852,38 @@
 
             // Tier 2 Fallback (AI Batch Pair Matching if dataAnswer RAM not bound)
             if (pairsToClick.length === 0) {
-                const cardsWithText = cardNodes.map(n => ({
-                    node: n,
-                    text: (getNodeText(n) || extractCocosTexts(n, 3).map(t => t.text).join(' ')).trim()
-                })).filter(c => c.text);
+                const cardsWithText = cardNodes.map(n => {
+                    const txt = (getNodeText(n) || extractCocosTexts(n, 3).map(t => t.text).join(' ')).trim();
+                    const spriteClue = !txt ? extractSceneSpriteClues(n, 4)[0] : '';
+                    return { node: n, text: txt || (spriteClue ? `[Image: ${spriteClue}]` : '') };
+                }).filter(c => c.text);
                 if (cardsWithText.length >= 2) {
                     const qPrompt = getNodeText(matchComp.txtQuestion?.node || matchComp.txtQuestion) || 'Match the exact pairs';
                     const meta = await IOE.question?.solveQuestion(null, qPrompt, cardsWithText.map(c => c.text), 'pairs');
-                    let pairsArr = null;
-                    try { pairsArr = meta?.answer ? JSON.parse(meta.answer) : null; } catch (e) {}
-                    if (Array.isArray(pairsArr)) {
-                        for (const pair of pairsArr) {
-                            if (!Array.isArray(pair) || pair.length < 2) continue;
-                            const cardA = cardsWithText.find(c => !usedNodes.has(c.node) && c.text.toLowerCase() === String(pair[0]).trim().toLowerCase());
-                            const cardB = cardsWithText.find(c => c !== cardA && !usedNodes.has(c.node) && c.text.toLowerCase() === String(pair[1]).trim().toLowerCase());
-                            if (cardA && cardB) {
+                    if (Array.isArray(meta?.pairs) && meta.pairs.length > 0 && typeof meta.pairs[0]?.[0] === 'number') {
+                        for (const pair of meta.pairs) {
+                            const cardA = cardsWithText[pair[0]];
+                            const cardB = cardsWithText[pair[1]];
+                            if (cardA && cardB && cardA !== cardB && !usedNodes.has(cardA.node) && !usedNodes.has(cardB.node)) {
                                 usedNodes.add(cardA.node);
                                 usedNodes.add(cardB.node);
                                 pairsToClick.push([cardA.node, cardB.node, `${cardA.text} ↔ ${cardB.text}`]);
+                            }
+                        }
+                    }
+                    if (pairsToClick.length === 0) {
+                        let pairsArr = null;
+                        try { pairsArr = meta?.answer ? JSON.parse(meta.answer) : null; } catch (e) {}
+                        if (Array.isArray(pairsArr)) {
+                            for (const pair of pairsArr) {
+                                if (!Array.isArray(pair) || pair.length < 2) continue;
+                                const cardA = cardsWithText.find(c => !usedNodes.has(c.node) && c.text.toLowerCase() === String(pair[0]).trim().toLowerCase());
+                                const cardB = cardsWithText.find(c => c !== cardA && !usedNodes.has(c.node) && c.text.toLowerCase() === String(pair[1]).trim().toLowerCase());
+                                if (cardA && cardB) {
+                                    usedNodes.add(cardA.node);
+                                    usedNodes.add(cardB.node);
+                                    pairsToClick.push([cardA.node, cardB.node, `${cardA.text} ↔ ${cardB.text}`]);
+                                }
                             }
                         }
                     }
@@ -838,6 +931,109 @@
         }
     }
 
+    function alignReorderBlocks(wordBlocks, targetSentence, explicitOrder = null) {
+        // 1. Direct validated index permutation from AI
+        if (Array.isArray(explicitOrder) && explicitOrder.length === wordBlocks.length) {
+            const uniq = new Set(explicitOrder.map(Number));
+            if (uniq.size === wordBlocks.length && [...uniq].every(n => Number.isInteger(n) && n >= 0 && n < wordBlocks.length)) {
+                return explicitOrder.map(i => wordBlocks[Number(i)]);
+            }
+        }
+
+        const normReo = s => String(s || '').toLowerCase()
+            .replace(/[\u2018\u2019`]/g, "'")
+            .replace(/[^a-z0-9\s']/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+
+        const rawTarget = String(targetSentence || '').trim();
+        const punctOnlyBlocks = [];
+        const availableBlocks = [];
+        for (const blk of wordBlocks) {
+            if (!normReo(blk.text) && /^[.,!?;:]+$/.test(blk.text.trim())) {
+                punctOnlyBlocks.push(blk);
+            } else {
+                availableBlocks.push(blk);
+            }
+        }
+
+        const fullTarget = normReo(rawTarget);
+        const clickOrder = [];
+        let remaining = fullTarget;
+        let missingInsertIdx = -1;
+
+        while (remaining.length > 0 && availableBlocks.length > 0) {
+            remaining = remaining.trim();
+            let foundIdx = availableBlocks.findIndex(block => {
+                const cb = normReo(block.text);
+                return cb && (remaining === cb || remaining.startsWith(cb + ' '));
+            });
+            if (foundIdx < 0) {
+                foundIdx = availableBlocks.findIndex(block => {
+                    const cb = normReo(block.text);
+                    return cb && remaining.startsWith(cb);
+                });
+            }
+            if (foundIdx < 0) {
+                let bestPos = Infinity, bestIdx = -1, bestLen = 0;
+                availableBlocks.forEach((block, i) => {
+                    const cb = normReo(block.text);
+                    if (!cb) return;
+                    const esc = cb.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                    const m = new RegExp(`(?:^|\\s)${esc}(?:\\s|$)`).exec(remaining);
+                    const pos = m ? (m[0].startsWith(' ') ? m.index + 1 : m.index) : remaining.indexOf(cb);
+                    if (pos >= 0 && (pos < bestPos || (pos === bestPos && cb.length > bestLen))) {
+                        bestPos = pos; bestIdx = i; bestLen = cb.length;
+                    }
+                });
+                if (bestIdx >= 0 && bestPos < 36) {
+                    if (missingInsertIdx < 0) missingInsertIdx = clickOrder.length;
+                    const chosen = availableBlocks.splice(bestIdx, 1)[0];
+                    clickOrder.push(chosen);
+                    remaining = remaining.slice(bestPos + bestLen).trim();
+                    continue;
+                }
+                if (missingInsertIdx < 0) missingInsertIdx = clickOrder.length;
+                remaining = remaining.replace(/^\S+\s*/, '');
+                continue;
+            }
+            const chosen = availableBlocks.splice(foundIdx, 1)[0];
+            const cb = normReo(chosen.text);
+            clickOrder.push(chosen);
+            remaining = remaining.slice(cb.length).trim();
+        }
+
+        if (availableBlocks.length === 1 && clickOrder.length >= 2) {
+            const lastBlk = availableBlocks.pop();
+            const idxAt = (missingInsertIdx >= 0 && missingInsertIdx <= clickOrder.length) ? missingInsertIdx : clickOrder.length;
+            clickOrder.splice(idxAt, 0, lastBlk);
+        }
+
+        // Place standalone punctuation tiles (e.g. ",", ".", "?", "!") accurately according to rawTarget
+        for (const pBlk of punctOnlyBlocks) {
+            const ch = pBlk.text.trim();
+            if (/^[.!?]$/.test(ch)) {
+                clickOrder.push(pBlk);
+            } else {
+                const posInRaw = rawTarget.indexOf(ch);
+                if (posInRaw > 0) {
+                    const beforeNorm = normReo(rawTarget.slice(0, posInRaw));
+                    let acc = '';
+                    let insAt = clickOrder.length;
+                    for (let i = 0; i < clickOrder.length; i++) {
+                        acc = (acc + ' ' + normReo(clickOrder[i].text)).trim();
+                        if (acc.length >= beforeNorm.length) { insAt = i + 1; break; }
+                    }
+                    clickOrder.splice(insAt, 0, pBlk);
+                } else {
+                    clickOrder.push(pBlk);
+                }
+            }
+        }
+
+        return clickOrder;
+    }
+
     async function solveCocosWordReordering(scene) {
         if (!scene) return false;
         try {
@@ -850,8 +1046,17 @@
             let wordBlocks = [];
             let answerBtn = gamePlayComp?.btnSubmit ? { node: gamePlayComp.btnSubmit.node || gamePlayComp.btnSubmit, text: 'ANSWER', name: 'btnSubmit' } : null;
 
-            if (reorderComp && reorderComp.listText.length >= 4) {
-                const filledSlots = Array.isArray(reorderComp.listAnswer) ? reorderComp.listAnswer.filter(Boolean).length : 0;
+            if (reorderComp && reorderComp.listText.length >= 2) {
+                const filledSlots = Array.isArray(reorderComp.listAnswer) ? reorderComp.listAnswer.filter(Boolean) : [];
+                // Clear dirty partially-filled answer slots cleanly so we click full sentence in exact order
+                if (filledSlots.length > 0 && filledSlots.length < reorderComp.listText.length) {
+                    for (const slotNode of filledSlots) {
+                        if (slotNode && typeof slotNode === 'object' && canTraverseNode(slotNode)) {
+                            await clickCocosNode(slotNode);
+                            await IOE.delay?.(120);
+                        }
+                    }
+                }
                 for (const tileNode of reorderComp.listText) {
                     if (!canTraverseNode(tileNode)) continue;
                     if (typeof tileNode.opacity === 'number' && tileNode.opacity <= 8) continue;
@@ -860,7 +1065,7 @@
                         wordBlocks.push({ node: tileNode, text: txt.trim(), name: tileNode.name || '' });
                     }
                 }
-                if (filledSlots === 0 && wordBlocks.length < reorderComp.listText.length) return false;
+                if (filledSlots.length === 0 && wordBlocks.length < reorderComp.listText.length) return false;
             } else {
                 const sceneHasLongPassage = extractCocosTexts(scene).some(x => x.text.length > 90);
                 if (sceneHasLongPassage) return false;
@@ -885,8 +1090,8 @@
                 }
             }
 
-            // Reorder scenes usually show >= 4 clickable word pills with a prompt or without A/B/C/D options
-            if (wordBlocks.length < 4) return false;
+            const minBlocks = reorderComp ? 2 : 4;
+            if (wordBlocks.length < minBlocks) return false;
             const looksLikeMC = wordBlocks.every(w => /^[A-D][.:)]/i.test(w.text));
             if (looksLikeMC) return false;
 
@@ -896,74 +1101,18 @@
                 .map(x => x.text.trim())
                 .filter(t => !words.includes(t) && !isHudChromeText(t) && !/^(id:|round:|score|\d+(\.\d+)?)$/i.test(t));
             const stem = texts.join(' ');
+            const reorderQId = reorderComp?.questionId ?? reorderComp?.data?.id ?? gamePlayComp?.currentQuest?.id ?? null;
             const promptContext = `Arrange words: ${words.join(' | ')}${stem ? ' (' + stem + ')' : ''}`;
-            const meta = await IOE.question?.solveQuestion(null, promptContext, words, 'reorder');
+            const meta = await IOE.question?.solveQuestion(reorderQId, promptContext, words, 'reorder');
             if (!meta || !meta.answer) return false;
 
-            const normReo = s => String(s || '').toLowerCase()
-                .replace(/[\u2018\u2019`]/g, "'")
-                .replace(/[^a-z0-9\s']/g, ' ')
-                .replace(/\s+/g, ' ')
-                .trim();
-            const fullTarget = normReo(meta.answer);
-            const availableBlocks = wordBlocks.slice();
-            const clickOrder = [];
-            let remaining = fullTarget;
-            let missingInsertIdx = -1;
-
-            while (remaining.length > 0 && availableBlocks.length > 0) {
-                remaining = remaining.trim();
-                let foundIdx = availableBlocks.findIndex(block => {
-                    const cb = normReo(block.text);
-                    return cb && (remaining === cb || remaining.startsWith(cb + ' '));
-                });
-                if (foundIdx < 0) {
-                    foundIdx = availableBlocks.findIndex(block => {
-                        const cb = normReo(block.text);
-                        return cb && remaining.startsWith(cb);
-                    });
-                }
-                if (foundIdx < 0) {
-                    let bestPos = Infinity, bestIdx = -1, bestLen = 0;
-                    availableBlocks.forEach((block, i) => {
-                        const cb = normReo(block.text);
-                        if (!cb) return;
-                        const esc = cb.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                        const m = new RegExp(`(?:^|\\s)${esc}(?:\\s|$)`).exec(remaining);
-                        const pos = m ? (m[0].startsWith(' ') ? m.index + 1 : m.index) : remaining.indexOf(cb);
-                        if (pos >= 0 && (pos < bestPos || (pos === bestPos && cb.length > bestLen))) {
-                            bestPos = pos; bestIdx = i; bestLen = cb.length;
-                        }
-                    });
-                    if (bestIdx >= 0 && bestPos < 36) {
-                        if (missingInsertIdx < 0) missingInsertIdx = clickOrder.length;
-                        const chosen = availableBlocks.splice(bestIdx, 1)[0];
-                        clickOrder.push(chosen);
-                        remaining = remaining.slice(bestPos + bestLen).trim();
-                        continue;
-                    }
-                    if (missingInsertIdx < 0) missingInsertIdx = clickOrder.length;
-                    remaining = remaining.replace(/^\S+\s*/, '');
-                    continue;
-                }
-                const chosen = availableBlocks.splice(foundIdx, 1)[0];
-                const cb = normReo(chosen.text);
-                clickOrder.push(chosen);
-                remaining = remaining.slice(cb.length).trim();
-            }
-
-            if (availableBlocks.length === 1 && clickOrder.length >= 2) {
-                const lastBlk = availableBlocks.pop();
-                const idxAt = (missingInsertIdx >= 0 && missingInsertIdx <= clickOrder.length) ? missingInsertIdx : clickOrder.length;
-                clickOrder.splice(idxAt, 0, lastBlk);
-            }
-
-            if (clickOrder.length < Math.max(3, wordBlocks.length)) {
+            const clickOrder = alignReorderBlocks(wordBlocks, meta.answer, meta.order);
+            if (clickOrder.length < Math.max(minBlocks, wordBlocks.length)) {
                 IOE.toast(`⚠️ Chưa ghép đủ từ (${clickOrder.length}/${wordBlocks.length}) — tạm dừng nộp để tránh sót!`, 2000);
                 return false;
             }
             const totalReorderQ = IOE.state?.totalExamQuestions || gamePlayComp?.quest?.data?.questionArr?.length || 10;
-            const curKey = `${promptContext.slice(0, 48)}`;
+            const curKey = `${promptContext.slice(0, 64)}`;
             if (IOE.state.currentQuestKey !== curKey) {
                 IOE.state.currentQuestKey = curKey;
                 IOE.state.questStartedAt = Date.now();
@@ -999,6 +1148,8 @@
                 await IOE.delay?.(320);
                 await clickCocosNode(answerBtn.node);
             }
+            IOE.state.lastAnsweredQuestKey = curKey;
+            IOE.state.lastAnsweredAt = Date.now();
             IOE.toast(`🧩 Đã ghép ${clickOrder.length} khối từ!`, 1500);
             return true;
         } catch (e) {
@@ -1126,13 +1277,68 @@
         return /^(score|điểm|time|timer|thời gian|\d{1,2}:\d{2}|câu\s*\d+(\/\d+)?|question\s*\d+(\/\d+)?|\d+\/\d+)$/i.test(s);
     }
 
-    async function solveCanvasGame() {
+    function isChromeControlButton(c) {
+        const nl = (c?.name || '').toLowerCase();
+        const t = (c?.text || '').trim().toLowerCase();
+        if (!t && /(sound|audio|mute|music|speaker|close|exit|back|home|help|guide|setting|full|screen|replay|hint|scroll)/i.test(nl)) return true;
+        if (/^(sound|mute|âm thanh|thoát|exit|back|quay lại|hướng dẫn|help|close|x|\?)$/i.test(t)) return true;
+        return false;
+    }
+
+    async function fillCanvasAnswer(ansStr) {
+        const clean = String(ansStr || '').trim();
+        if (!clean) return false;
+        const cocosScene = getCocosScene();
+        if (cocosScene) {
+            const { gamePlayComp, textComp } = inspectIoeGameComponents(cocosScene);
+            const maxInput = Number(textComp?.questionModel?.questionContent?.maxInput || 0);
+            if (typeof textComp?.inputTxt === 'string' && (maxInput > 0 || !textComp.buttons?.some(b => b?.btnIdx !== 6 && (b.btnTxt || b.btnContent)))) {
+                const rawQ = String(textComp.questionModel?.questionContent?.content || '');
+                const finalTyped = maxInput > 0
+                    ? (IOE.question?.extractMissingLetters ? IOE.question.extractMissingLetters(rawQ, clean, maxInput) : clean.slice(0, maxInput))
+                    : clean;
+                textComp.inputTxt = finalTyped;
+                try { textComp.updateQuestContent?.(); } catch (e) {}
+                const submitBtnComp = textComp.buttons?.find?.(b => b.btnIdx === 6 && b.node && canTraverseNode(b.node));
+                if (submitBtnComp?.node) await clickCocosNode(submitBtnComp.node);
+                else if (typeof textComp.onKeyEnterPress === 'function') textComp.onKeyEnterPress();
+                return true;
+            }
+            const clickables = findCocosClickables(cocosScene).filter(c => !isChromeControlButton(c));
+            const matched = matchCocosButton(clickables, clean);
+            if (matched) {
+                await clickCocosNode(matched.node);
+                return true;
+            }
+            const cc = win.cc;
+            if (cc?.EditBox) {
+                let filledEb = false;
+                (function fillEB(n) {
+                    if (!n || !canTraverseNode(n)) return;
+                    const eb = typeof n.getComponent === 'function' ? (n.getComponent(cc.EditBox) || n.getComponent('cc.EditBox')) : null;
+                    if (eb) {
+                        eb.string = clean;
+                        if (eb._impl?._elem) setDomInputValue(eb._impl._elem, clean);
+                        if (typeof eb._updateStringLabel === 'function') eb._updateStringLabel();
+                        filledEb = true;
+                    }
+                    const ch = (typeof n.getChildren === 'function' ? n.getChildren() : n.children) || [];
+                    ch.forEach(fillEB);
+                })(cocosScene);
+                if (filledEb) return true;
+            }
+        }
+        return typeCanvasString(clean);
+    }
+
+    async function solveCanvasGame(forceRun = false) {
         if (!isLicensed()) return false;
         try { IOE.question?.scanCocosMemoryForAnswers?.(); } catch (e) {}
 
         const cocosScene = getCocosScene();
         if (cocosScene) {
             const clickables = findCocosClickables(cocosScene);
+            const nonChromeClickables = clickables.filter(c => !isChromeControlButton(c));
 
             // Recover cleanly if "Bạn chưa chọn hết các từ" popup is blocking the screen
             const modalTexts = extractCocosTexts(cocosScene).map(t => t.text).join(' ');
@@ -1145,15 +1351,19 @@
                 }
             }
 
-            // Only auto-press OK / Start if it's an intro/transition screen (<= 3 clickable buttons total)
-            if (clickables.length > 0 && clickables.length <= 3) {
-                for (const c of clickables) {
-                    const tl = c.text.toLowerCase();
-                    if (tl === 'ok' || tl === 'start' || tl === 'bắt đầu' || tl === 'tiếp tục') {
-                        await clickCocosNode(c.node);
-                        IOE.toast('🚀 Tiếp tục màn Cocos2d!', 1100);
-                        await IOE.delay?.(700);
-                        return true;
+            const { gamePlayComp, reorderComp, matchComp, clozeComp, textComp, nextBtnComp } = inspectIoeGameComponents(cocosScene);
+
+            // Only auto-press OK / Start / Tiếp tục if it's an intro/transition screen (<= 3 non-chrome clickable buttons and no active question component)
+            if (!reorderComp && !matchComp && !clozeComp && (!textComp || textComp.canClick === false)) {
+                if (nonChromeClickables.length > 0 && nonChromeClickables.length <= 3) {
+                    for (const c of nonChromeClickables) {
+                        const tl = c.text.toLowerCase();
+                        if (/^(ok|start|play|bắt đầu|chơi ngay|vào chơi|làm bài|tiếp tục|tiếp theo|câu tiếp|câu tiếp theo|next|continue)$/.test(tl)) {
+                            await clickCocosNode(c.node);
+                            IOE.toast('🚀 Tiếp tục màn Cocos2d!', 1100);
+                            await IOE.delay?.(700);
+                            return true;
+                        }
                     }
                 }
             }
@@ -1169,13 +1379,21 @@
 
             // 3. Multiple Choice / True-False / Reading Comprehension / Fill-in-the-blank
             const { width: W, height: H } = getLogicalCanvasSize();
-            const { gamePlayComp, textComp } = inspectIoeGameComponents(cocosScene);
-            if (textComp && textComp.canClick === false) return false;
+            if (textComp && textComp.canClick === false) {
+                const nextNode = nextBtnComp?.node || nextBtnComp;
+                if (nextNode && canTraverseNode(nextNode)) {
+                    await clickCocosNode(nextNode);
+                    await IOE.delay?.(500);
+                    return true;
+                }
+                return false;
+            }
 
             const cocosTexts = extractCocosTexts(cocosScene);
             if (cocosTexts.length > 0 || textComp) {
                 const tabBtns = [];
                 let separateSubmitNode = gamePlayComp?.btnSubmit?.node || gamePlayComp?.btnSubmit || null;
+                let separateNextNode = nextBtnComp?.node || nextBtnComp || null;
                 let optBtns = [];
 
                 for (const c of clickables) {
@@ -1183,7 +1401,8 @@
                     const t = (c.text || '').trim();
                     const nl = (c.name || '').toLowerCase();
                     if (!t) continue;
-                    if (/^\d{1,2}$/.test(t) && c.worldY > H * 0.60) {
+                    const isLikelyTab = /^\d{1,2}$/.test(t) && (c.worldY > H * 0.60 || c.worldY < H * 0.22 || /(apple|tab|quest|cau|num)/i.test(nl));
+                    if (isLikelyTab) {
                         const num = parseInt(t, 10);
                         if (num >= 1 && num <= 20 && !tabBtns.some(x => x.num === num)) {
                             tabBtns.push({ num, node: c.node, worldX: c.worldX });
@@ -1194,9 +1413,13 @@
                         if (!separateSubmitNode) separateSubmitNode = c.node;
                         continue;
                     }
+                    if (/^(tiếp tục|câu tiếp|câu tiếp theo|câu sau|next|continue)$/i.test(t) || /(btnnext|nextbtn|continue)/i.test(nl)) {
+                        if (!separateNextNode) separateNextNode = c.node;
+                        continue;
+                    }
                     if (isHudChromeText(t) || /^\d+\s+\d+$/.test(t) || /(next|skip|close|sound|back|reset|hint|scroll)/.test(nl)) continue;
                     if (/^(tiếp tục|bỏ qua|nghe lại|next|ok|start|score|\d+(\.\d+)?)$/i.test(t)) continue;
-                    optBtns.push(c);
+                    optBtns.push({ ...c, rawText: getNodeRawText(c.node) || c.text });
                 }
                 tabBtns.sort((a, b) => a.num - b.num);
 
@@ -1205,17 +1428,20 @@
                     const activeBtns = textComp.buttons.filter(b => b?.node && canTraverseNode(b.node) && b.btnIdx !== 6);
                     const isTfButtons = activeBtns.filter(b => (b.btnIdx === 0 || b.btnIdx === 1) && !(b.btnTxt || b.btnContent || getNodeText(b.node))).length === 2;
                     const compBtns = activeBtns
-                        .map(b => {
-                            let txt = String(b.btnTxt || b.btnContent || getNodeText(b.node) || '').replace(/<[^>]+>/g, '').trim();
+                        .map((b, idx) => {
+                            const rawOpt = String(b.btnTxt || b.btnContent || getNodeRawText(b.node) || '').trim();
+                            let txt = rawOpt.replace(/<[^>]+>/g, '').trim();
                             if (!txt && isTfButtons) txt = b.btnIdx === 1 ? 'True' : (b.btnIdx === 0 ? 'False' : '');
-                            else if (!txt && b.btnUrl) {
-                                optionImageUrls.push(String(b.btnUrl));
-                                txt = `[Image: ${String(b.btnUrl).split('/').pop()}]`;
+                            const imgUrl = String(b.btnUrl || '').trim();
+                            if (imgUrl) {
+                                optionImageUrls[idx] = imgUrl;
+                                if (!txt) txt = `[Image: ${imgUrl.split('/').pop()}]`;
                             }
-                            return { node: b.node, text: txt, btnComp: b, name: b.node.name || '' };
+                            return { node: b.node, text: txt, rawText: rawOpt || txt, btnComp: b, name: b.node.name || '' };
                         })
                         .filter(b => b.text);
                     if (compBtns.length >= 2) optBtns = compBtns;
+                    optionImageUrls = optionImageUrls.filter(Boolean);
                 }
 
                 const optSet = new Set(optBtns.map(b => b.text.trim()));
@@ -1233,10 +1459,11 @@
                 const descPart = qModel?.questionDescription;
                 const contPart = qModel?.questionContent;
                 const isUrlStr = (s) => /^https?:\/\//i.test(String(s || '').trim());
+                const fmtEmph = IOE.question?.preserveEmphasisText || ((s) => String(s || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
                 const modelText = [
-                    (descPart && !descPart.hasAudio && !descPart.hasImage && !isUrlStr(descPart.content)) ? descPart.content : '',
-                    (contPart && !contPart.hasAudio && !contPart.hasImage && !isUrlStr(contPart.content)) ? contPart.content : ''
-                ].filter(Boolean).join(' ').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+                    (descPart && !descPart.hasAudio && !descPart.hasImage && !isUrlStr(descPart.content)) ? fmtEmph(descPart.content) : '',
+                    (contPart && !contPart.hasAudio && !contPart.hasImage && !isUrlStr(contPart.content)) ? fmtEmph(contPart.content) : ''
+                ].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
 
                 const longPassages = stemTexts.filter(t => t.length >= 60 && (!modelText || !modelText.includes(t)));
                 const spriteClues = extractSceneSpriteClues(cocosScene);
@@ -1247,18 +1474,45 @@
                     qPrompt += ` [Image hints: ${spriteClues.slice(0, 5).join(', ')}]`;
                 }
 
-                const audioUrl = String(textComp?.remoteSound || (descPart?.hasAudio && descPart.content) || (contPart?.hasAudio && contPart.content) || '').replace(/\.MP3$/i, '.mp3').trim();
-                const imageUrl = String((descPart?.hasImage && descPart.content) || (contPart?.hasImage && contPart.content) || '').trim();
+                let audioUrl = String(
+                    textComp?.remoteSound ||
+                    gamePlayComp?.remoteSound ||
+                    (descPart?.hasAudio && descPart.content) ||
+                    (contPart?.hasAudio && contPart.content) ||
+                    qModel?.sound ||
+                    qModel?.audioUrl ||
+                    ''
+                ).replace(/\.MP3$/i, '.mp3').trim();
+                if (!audioUrl && /(listen|nghe|audio|sound|recording)/i.test(qPrompt) && IOE.state.lastMediaAudioUrl && (Date.now() - (IOE.state.lastMediaAudioAt || 0) < 25000)) {
+                    audioUrl = IOE.state.lastMediaAudioUrl;
+                }
+                const imageUrl = String((descPart?.hasImage && descPart.content) || (contPart?.hasImage && contPart.content) || qModel?.imageUrl || '').trim();
                 const maxInput = Number(contPart?.maxInput || 0);
 
                 const qId = qModel?.questionId ?? null;
                 const qKey = String(qId || `${qPrompt.slice(0, 96)}#${qPrompt.slice(-64)}:${qPrompt.length}`);
+
+                // Anti-double-click cooldown during transition animation for the same question
+                const cooldownMs = IOE.featureConfigs?.questionMode === 'turbo' ? 700 : 2200;
+                if (!forceRun && IOE.state.lastAnsweredQuestKey === qKey && (Date.now() - (IOE.state.lastAnsweredAt || 0)) < cooldownMs) {
+                    return false;
+                }
+
                 if (IOE.state.currentQuestKey !== qKey) {
                     IOE.state.currentQuestKey = qKey;
                     IOE.state.questStartedAt = Date.now();
                 }
+
                 const optStrings = optBtns.map(b => b.text);
-                const meta = await IOE.question?.solveQuestion(qId, qPrompt, optStrings, maxInput > 0 ? 'blank' : '', { audioUrl, imageUrl, optionImageUrls, maxInput });
+                const displayOptions = optBtns.map(b => fmtEmph(b.rawText || b.text) || b.text);
+                const isBlankTask = maxInput > 0 || (typeof textComp?.inputTxt === 'string' && optBtns.length === 0);
+                const meta = await IOE.question?.solveQuestion(
+                    qId,
+                    qPrompt,
+                    optStrings,
+                    isBlankTask ? 'blank' : '',
+                    { audioUrl, imageUrl, optionImageUrls, maxInput, displayOptions }
+                );
                 if (meta?.answer) {
                     const ansStr = String(meta.answer).trim();
                     if (IOE.pacing?.isHumanPacingActive?.()) {
@@ -1270,21 +1524,26 @@
                         }
                     }
 
-                    // a0. Native IOE ContentComponent fill-in-the-blank (inputTxt + maxInput + btnIdx 6)
-                    if (maxInput > 0 && typeof textComp?.inputTxt === 'string') {
-                        const rawLetters = ansStr.replace(/[^a-zA-Z0-9']/g, '');
-                        const finalTyped = (rawLetters.length === maxInput ? rawLetters : ansStr.trim()).slice(0, maxInput);
+                    // a0. Native IOE ContentComponent fill-in-the-blank (both fixed maxInput and unlimited inputTxt)
+                    if (typeof textComp?.inputTxt === 'string' && (maxInput > 0 || optBtns.length === 0)) {
+                        const finalTyped = maxInput > 0
+                            ? (IOE.question?.extractMissingLetters ? IOE.question.extractMissingLetters(qPrompt, ansStr, maxInput) : ansStr.slice(0, maxInput))
+                            : ansStr;
                         textComp.inputTxt = finalTyped;
                         try { textComp.updateQuestContent?.(); } catch (e) {}
-                        IOE.toast(`✍️ Đã điền đáp án (${finalTyped.length}/${maxInput}): ${finalTyped}`, 1400);
-                        if (finalTyped.length < maxInput) return false;
+                        IOE.toast(maxInput > 0 ? `✍️ Đã điền đáp án (${finalTyped.length}/${maxInput}): ${finalTyped}` : `✍️ Đã điền đáp án: ${finalTyped}`, 1400);
+                        if (maxInput > 0 && finalTyped.length < maxInput) return false;
                         const submitBtnComp = textComp.buttons?.find?.(b => b.btnIdx === 6 && b.node && canTraverseNode(b.node));
                         await IOE.delay?.(220);
                         if (submitBtnComp?.node) {
                             await clickCocosNode(submitBtnComp.node);
                         } else if (typeof textComp.onKeyEnterPress === 'function') {
                             textComp.onKeyEnterPress();
+                        } else if (separateSubmitNode) {
+                            await clickCocosNode(separateSubmitNode);
                         }
+                        IOE.state.lastAnsweredQuestKey = qKey;
+                        IOE.state.lastAnsweredAt = Date.now();
                         return true;
                     }
 
@@ -1303,37 +1562,48 @@
                         })(cocosScene);
 
                         if (editBoxes.length > 0) {
+                            const finalEbAns = maxInput > 0 && IOE.question?.extractMissingLetters
+                                ? IOE.question.extractMissingLetters(qPrompt, ansStr, maxInput)
+                                : ansStr;
                             for (const eb of editBoxes) {
-                                eb.comp.string = ansStr;
-                                if (eb.comp._impl?._elem) setDomInputValue(eb.comp._impl._elem, ansStr);
+                                eb.comp.string = finalEbAns;
+                                if (eb.comp._impl?._elem) setDomInputValue(eb.comp._impl._elem, finalEbAns);
                                 if (typeof eb.comp._updateStringLabel === 'function') eb.comp._updateStringLabel();
                                 if (cc?.Component?.EventHandler?.emitEvents) {
-                                    if (Array.isArray(eb.comp.textChanged)) cc.Component.EventHandler.emitEvents(eb.comp.textChanged, ansStr, eb.comp);
+                                    if (Array.isArray(eb.comp.textChanged)) cc.Component.EventHandler.emitEvents(eb.comp.textChanged, finalEbAns, eb.comp);
                                     if (Array.isArray(eb.comp.editingDidEnded)) cc.Component.EventHandler.emitEvents(eb.comp.editingDidEnded, eb.comp);
                                 }
                                 eb.node.emit?.('text-changed', eb.comp);
                                 eb.node.emit?.('editing-did-ended', eb.comp);
                             }
-                            IOE.toast(`✍️ Đã điền EditBox: ${ansStr}`, 1400);
+                            IOE.toast(`✍️ Đã điền EditBox: ${finalEbAns}`, 1400);
                             const submitNode = gamePlayComp?.btnSubmit?.node || gamePlayComp?.btnSubmit ||
                                 textComp?.buttons?.find?.(b => b.btnIdx === 6)?.node ||
+                                separateNextNode ||
                                 clickables.find(c => /(submit|answer|trả lời|nộp bài|xác nhận|ok|next)/i.test(c.text + ' ' + c.name))?.node;
                             if (submitNode) {
                                 await IOE.delay?.(250);
                                 await clickCocosNode(submitNode);
                             }
+                            IOE.state.lastAnsweredQuestKey = qKey;
+                            IOE.state.lastAnsweredAt = Date.now();
                             return true;
                         }
                     }
 
                     // b. Click matched multiple-choice / True-False button cleanly (+ tab advance or separate Submit)
                     if (optBtns.length > 0) {
-                        const matchedBtn = matchCocosButton(optBtns, ansStr);
+                        let matchedBtn = matchCocosButton(optBtns, ansStr);
+                        if (!matchedBtn && typeof meta.index === 'number' && optBtns[meta.index]) {
+                            matchedBtn = optBtns[meta.index];
+                        }
                         if (matchedBtn) {
                             await clickCocosNode(matchedBtn.node);
+                            IOE.state.lastAnsweredQuestKey = qKey;
+                            IOE.state.lastAnsweredAt = Date.now();
                             IOE.toast(`⚡ [Cocos2d] Chọn: ${matchedBtn.text || ansStr}`, 1400);
 
-                            const hasSeparateSubmit = separateSubmitNode && separateSubmitNode !== matchedBtn.node && !textComp;
+                            const hasSeparateSubmit = separateSubmitNode && separateSubmitNode !== matchedBtn.node;
                             if (tabBtns.length >= 2) {
                                 if (!IOE.state._visitedTabs) IOE.state._visitedTabs = new Set();
                                 IOE.state._visitedTabs.add(qKey);
@@ -1357,9 +1627,12 @@
                                         IOE.state._visitedTabs.clear();
                                     }
                                 }
-                            } else if (hasSeparateSubmit) {
+                            } else if (hasSeparateSubmit && !textComp) {
                                 await IOE.delay?.(320);
                                 await clickCocosNode(separateSubmitNode);
+                            } else if (separateNextNode && separateNextNode !== matchedBtn.node && !textComp) {
+                                await IOE.delay?.(320);
+                                await clickCocosNode(separateNextNode);
                             }
                             return true;
                         }
@@ -1367,6 +1640,8 @@
 
                     // c. Keyboard/DOM typing fallback
                     typeCanvasString(ansStr);
+                    IOE.state.lastAnsweredQuestKey = qKey;
+                    IOE.state.lastAnsweredAt = Date.now();
                     return true;
                 }
             }
@@ -1380,6 +1655,7 @@
         const sc = getCocosScene();
         const texts = sc ? extractCocosTexts(sc) : [];
         const clicks = sc ? findCocosClickables(sc) : [];
+        const comps = sc ? inspectIoeGameComponents(sc) : {};
         return {
             ccPresent: !!win.cc,
             sceneFound: !!sc,
@@ -1388,6 +1664,13 @@
             canvasCount: document.querySelectorAll('canvas').length,
             cocosTextCount: texts.length,
             cocosClickableCount: clicks.length,
+            detectedComps: {
+                gamePlay: !!comps.gamePlayComp,
+                reorder: !!comps.reorderComp,
+                match: !!comps.matchComp,
+                cloze: !!comps.clozeComp,
+                text: !!comps.textComp
+            },
             sampleTexts: texts.slice(0, 6).map(t => t.text),
             createJsRoot: !!(win.exportRoot || win.stage)
         };
@@ -1399,6 +1682,8 @@
         solveCocosMatchingPairs,
         solveCocosWordReordering,
         solveCreateJSGame,
+        fillCanvasAnswer,
+        alignReorderBlocks,
         getCocosScene,
         canTraverseNode,
         isNodeVisible,

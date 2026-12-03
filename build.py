@@ -86,6 +86,8 @@ def make_userscript_header(ver, is_coke=False):
 // @author       YanzBn
 // @match        *://ioe.vn/*
 // @match        *://*.ioe.vn/*
+// @match        *://*.ioe.edu.vn/*
+// @match        *://go.vn/*
 // @match        *://*.go.vn/*
 // @match        *://*.vtc.vn/*
 // @match        *://*.vtconline.vn/*
@@ -195,6 +197,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 const fd = new FormData();
                 fd.append('file', new Blob([bytes], { type: 'audio/mpeg' }), 'question.mp3');
                 fd.append('model', whisperModel || 'whisper-large-v3-turbo');
+                fd.append('language', 'en');
                 init.method = 'POST';
                 init.body = fd;
                 delete cleanHeaders['Content-Type'];
@@ -240,6 +243,8 @@ def write_extension_dir(target_dir, code, name_suffix=""):
                 "matches": [
                     "*://ioe.vn/*",
                     "*://*.ioe.vn/*",
+                    "*://*.ioe.edu.vn/*",
+                    "*://go.vn/*",
                     "*://*.go.vn/*",
                     "*://*.vtc.vn/*",
                     "*://*.vtconline.vn/*",
@@ -256,6 +261,8 @@ def write_extension_dir(target_dir, code, name_suffix=""):
                 "matches": [
                     "*://ioe.vn/*",
                     "*://*.ioe.vn/*",
+                    "*://*.ioe.edu.vn/*",
+                    "*://go.vn/*",
                     "*://*.go.vn/*",
                     "*://*.vtc.vn/*",
                     "*://*.vtconline.vn/*",
@@ -272,6 +279,8 @@ def write_extension_dir(target_dir, code, name_suffix=""):
         "host_permissions": [
             "*://ioe.vn/*",
             "*://*.ioe.vn/*",
+            "*://*.ioe.edu.vn/*",
+            "*://go.vn/*",
             "*://*.go.vn/*",
             "*://*.vtc.vn/*",
             "*://*.vtconline.vn/*",
@@ -289,7 +298,7 @@ def write_extension_dir(target_dir, code, name_suffix=""):
         "web_accessible_resources": [
             {
                 "resources": ["YANZIOE.js", "bridge.js"],
-                "matches": ["*://ioe.vn/*", "*://*.ioe.vn/*", "*://*.go.vn/*", "*://*.vtc.vn/*", "*://*.vtconline.vn/*", "*://vtconline.vn/*", "*://*.goplay.vn/*", "*://api-edu.go.vn/*"]
+                "matches": ["*://ioe.vn/*", "*://*.ioe.vn/*", "*://*.ioe.edu.vn/*", "*://go.vn/*", "*://*.go.vn/*", "*://*.vtc.vn/*", "*://*.vtconline.vn/*", "*://vtconline.vn/*", "*://*.goplay.vn/*", "*://api-edu.go.vn/*"]
             }
         ]
     }
