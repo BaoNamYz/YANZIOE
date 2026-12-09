@@ -1,4 +1,4 @@
-/* YANZIOE VIP v1.3.5 */
+/* YANZIOE VIP v1.3.6 */
 (function() {
     const _w = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
     const _sym = Symbol.for('yanz.ioe.core');
@@ -221,6 +221,34 @@
         document.documentElement.dataset.ioeMainLoaded = '1';
     }
 
+    const SPEED_PRESETS = {
+        ultra_safe: { solveDelayMs: 5000, fillDelayMs: 165, questionMode: 'stealth', humanPacing: true, label: 'Siêu chống quét' },
+        safe:       { solveDelayMs: 2800, fillDelayMs: 95,  questionMode: 'stealth', humanPacing: true, label: 'Chuẩn chống quét' },
+        fast:       { solveDelayMs: 1200, fillDelayMs: 45,  questionMode: 'stealth', humanPacing: true, label: 'Nhanh vừa' },
+        turbo:      { solveDelayMs: 300,  fillDelayMs: 0,   questionMode: 'turbo',   humanPacing: false, label: 'Siêu tốc Turbo' }
+    };
+
+    function humanJitter(baseMs, spread = 0.30) {
+        const b = Math.max(0, Number(baseMs || 0));
+        if (b <= 0) return 0;
+        // Triangular distribution clusters naturally around human median instead of robotic flat uniform noise
+        const tri = (Math.random() + Math.random()) / 2; // 0..1 centered at 0.5
+        const factor = (1 - spread) + (tri * 2 * spread);
+        return Math.max(0, b * factor);
+    }
+
+    function applySpeedPreset(presetName) {
+        const p = SPEED_PRESETS[presetName];
+        if (!p) return null;
+        ioeState.featureConfigs.speedPreset = presetName;
+        ioeState.featureConfigs.solveDelayMs = p.solveDelayMs;
+        ioeState.featureConfigs.autoDelay = p.solveDelayMs;
+        ioeState.featureConfigs.fillDelayMs = p.fillDelayMs;
+        ioeState.featureConfigs.questionMode = p.questionMode;
+        ioeState.features.humanPacing = p.humanPacing;
+        return p;
+    }
+
     function isHumanPacingActive() {
         if (ioeState.state?._forcePacingForTest) return true;
         if (ioeState.features?.humanPacing === false) return false;
@@ -229,6 +257,87 @@
             if (typeof location !== 'undefined' && !String(location.protocol || '').startsWith('http')) return false;
         } catch (e) {}
         return true;
+    }
+
+    function getConfiguredSolveMs() {
+        const cfg = ioeState.featureConfigs || {};
+        const raw = Number(cfg.solveDelayMs ?? cfg.autoDelay ?? 2800);
+        return Math.max(250, Math.min(12000, Number.isFinite(raw) ? raw : 2800));
+    }
+
+    function getConfiguredFillMs() {
+        const cfg = ioeState.featureConfigs || {};
+        const raw = Number(cfg.fillDelayMs ?? 95);
+        return Math.max(0, Math.min(450, Number.isFinite(raw) ? raw : 95));
+    }
+
+    function getSolveDelayMs(hasAudio = false, isLongPassage = false) {
+        const cfg = ioeState.featureConfigs || {};
+        const base = getConfiguredSolveMs();
+        if (cfg.questionMode === 'turbo') {
+            return Math.max(180, Math.min(base, 500));
+        }
+        if (ioeState.features?.humanPacing === false) {
+            return Math.max(220, base);
+        }
+        let target = base;
+        if (hasAudio) target = Math.max(target, Math.min(base + 1200, 5200));
+        if (isLongPassage) target = Math.min(target + 700, 12000);
+        return Math.max(250, Math.round(humanJitter(target, 0.25)));
+    }
+
+    function getFillCharDelayMs() {
+        const fillMs = getConfiguredFillMs();
+        if (fillMs <= 0) return 0;
+        if (!isHumanPacingActive() && !ioeState.state?._forceFillDelayForTest) return 0;
+        return Math.max(8, Math.round(humanJitter(fillMs, 0.35)));
+    }
+
+    function getFillActionDelayMs(kind = 'click') {
+        const pacingOn = isHumanPacingActive() || !!ioeState.state?._forceFillDelayForTest;
+        const fillMs = getConfiguredFillMs();
+        if (!pacingOn || fillMs <= 0) {
+            if (kind === 'char') return 0;
+            if (kind === 'blank') return 40;
+            if (kind === 'tile') return 80;
+            if (kind === 'row') return 70;
+            if (kind === 'pair') return 110;
+            if (kind === 'submit') return 120;
+            return 70;
+        }
+        if (kind === 'char') return getFillCharDelayMs();
+        if (kind === 'blank') return Math.round(humanJitter(Math.max(120, fillMs * 3.0), 0.30));
+        if (kind === 'tile') return Math.round(humanJitter(Math.max(140, fillMs * 3.4), 0.30));
+        if (kind === 'row') return Math.round(humanJitter(Math.max(150, fillMs * 3.6), 0.30));
+        if (kind === 'pair') return Math.round(humanJitter(Math.max(240, fillMs * 5.2), 0.30));
+        if (kind === 'submit') return Math.round(humanJitter(Math.max(140, fillMs * 2.4), 0.25));
+        return Math.round(humanJitter(Math.max(100, fillMs * 2.0), 0.25));
+    }
+
+    async function waitFillStep(kind = 'click') {
+        const ms = getFillActionDelayMs(kind);
+        if (ms <= 0) return 0;
+        ioeState.state.lastPacingHeartbeat = Date.now();
+        await delay(ms);
+        return ms;
+    }
+
+    function getPollIntervalMs() {
+        if (ioeState.featureConfigs?.questionMode === 'turbo') return 450;
+        const base = getConfiguredSolveMs();
+        return Math.max(550, Math.min(2000, Math.round(base * 0.55)));
+    }
+
+    function getSettleDelayMs() {
+        if (ioeState.featureConfigs?.questionMode === 'turbo') return 220;
+        const base = getConfiguredSolveMs();
+        return Math.max(350, Math.min(1800, Math.round(base * 0.35)));
+    }
+
+    function getCooldownMs() {
+        if (ioeState.featureConfigs?.questionMode === 'turbo') return 550;
+        const base = getConfiguredSolveMs();
+        return Math.max(950, Math.min(3500, Math.round(base * 0.75)));
     }
 
     function getMinExamSeconds(totalItems = 10) {
@@ -241,7 +350,8 @@
             }
         } catch (e) {}
         const n = Math.max(1, Number(totalItems || 10));
-        const defaultFloor = Math.min(Math.max(34, Math.round(n * 4.5)), 95);
+        const perQSec = Math.max(4.5, Math.min(8.0, getConfiguredSolveMs() / 1000 * 1.4));
+        const defaultFloor = Math.min(Math.max(34, Math.round(n * perQSec)), 140);
         return Math.max(srv > 0 ? (srv + 5) : 0, defaultFloor);
     }
 
@@ -260,33 +370,48 @@
             const step = Math.min(1000, remain * 1000);
             await delay(step);
             slept += step;
-            if (slept > 120000) break;
+            if (slept > 140000) break;
         }
         return slept;
     }
 
     async function waitQuestionReadTime(minMs = 2600, hasAudio = false) {
         if (!isHumanPacingActive()) return 0;
-        const floor = hasAudio ? Math.max(minMs, 4200) : minMs;
+        const target = getSolveDelayMs(hasAudio, minMs >= 3200);
         const started = Number(ioeState.state?.questStartedAt || Date.now());
-        const need = floor - (Date.now() - started);
-        if (need <= 0) return 0;
-        const waitMs = Math.min(need + Math.floor(Math.random() * 750), 9000);
-        ioeState.state.lastPacingHeartbeat = Date.now();
-        await delay(waitMs);
-        return waitMs;
+        let remain = Math.min(Math.max(0, target - (Date.now() - started)), 12000);
+        if (remain <= 0) return 0;
+        let waited = 0;
+        while (remain > 0 && isHumanPacingActive()) {
+            ioeState.state.lastPacingHeartbeat = Date.now();
+            const chunk = Math.min(500, remain);
+            await delay(chunk);
+            waited += chunk;
+            remain -= chunk;
+        }
+        return waited;
     }
 
     let _devHarnessLicensed = false;
     const ioeState = {
-        version: '1.3.5',
+        version: '1.3.6',
         events,
         toast,
         delay,
         escHtml,
         onBodyReady,
         pacing: {
+            SPEED_PRESETS,
+            applySpeedPreset,
+            humanJitter,
             isHumanPacingActive,
+            getSolveDelayMs,
+            getFillCharDelayMs,
+            getFillActionDelayMs,
+            waitFillStep,
+            getPollIntervalMs,
+            getSettleDelayMs,
+            getCooldownMs,
             getMinExamSeconds,
             waitUntilMinElapsed,
             waitQuestionReadTime
@@ -339,7 +464,10 @@
                 return '';
             })(),
             aiProvider: 'gemini',
-            autoDelay: 3000,
+            autoDelay: 2800,
+            solveDelayMs: 2800,
+            fillDelayMs: 95,
+            speedPreset: 'safe',
             questionMode: 'stealth'
         }
     };
@@ -4133,7 +4261,6 @@
         const recordedAnswers = {};
         let filledCount = 0;
         let alreadyAllDone = false;
-        const rowDelayMs = IOE.featureConfigs?.questionMode === 'turbo' ? 75 : 150;
 
         async function solveVisibleRows() {
             let stepFilled = 0;
@@ -4176,7 +4303,8 @@
                     const cleanBtnTxt = stripOptPrefix(targetButton.text);
                     recordedAnswers[rNum] = chosenLetter ? `${chosenLetter} (${cleanBtnTxt || targetStr})` : (cleanBtnTxt || targetStr);
                     IOE.updateQuizSummary?.(totalBlanks, filledCount);
-                    await IOE.delay?.(rowDelayMs);
+                    if (IOE.pacing?.waitFillStep) await IOE.pacing.waitFillStep('row');
+                    else await IOE.delay?.(IOE.featureConfigs?.questionMode === 'turbo' ? 75 : 150);
                 } catch (e) {}
             }
             if (matchedCount >= Math.min(totalBlanks, validRows.length) && matchedCount > 0 && stepFilled === 0) {
@@ -4471,7 +4599,7 @@
         };
     }
 
-    function populateCocosEditBox(ebNode, ebComp, value) {
+    function populateCocosEditBox(ebNode, ebComp, value, emitEnd = true) {
         if (!ebComp) return false;
         const str = String(value ?? '');
         const cc = win.cc;
@@ -4483,16 +4611,66 @@
                 if (Array.isArray(ebComp.textChanged) && ebComp.textChanged.length > 0) {
                     cc.Component.EventHandler.emitEvents(ebComp.textChanged, str, ebComp);
                 }
-                if (Array.isArray(ebComp.editingDidEnded) && ebComp.editingDidEnded.length > 0) {
+                if (emitEnd && Array.isArray(ebComp.editingDidEnded) && ebComp.editingDidEnded.length > 0) {
                     cc.Component.EventHandler.emitEvents(ebComp.editingDidEnded, ebComp);
                 }
             }
             ebNode?.emit?.('text-changed', ebComp);
-            ebNode?.emit?.('editing-did-ended', ebComp);
+            if (emitEnd) ebNode?.emit?.('editing-did-ended', ebComp);
             return true;
         } catch (e) {
             return false;
         }
+    }
+
+    async function populateCocosEditBoxHuman(ebNode, ebComp, value, onStep = null) {
+        if (!ebComp) return false;
+        const str = String(value ?? '');
+        const charDelay = IOE.pacing?.getFillCharDelayMs?.() || 0;
+        if (charDelay <= 0 || str.length <= 1) {
+            const ok = populateCocosEditBox(ebNode, ebComp, str, true);
+            if (onStep) { try { onStep(str, ebComp); } catch (e) {} }
+            return ok;
+        }
+        try {
+            for (let i = 0; i < str.length; i++) {
+                const partial = str.slice(0, i + 1);
+                const isLast = (i === str.length - 1);
+                populateCocosEditBox(ebNode, ebComp, partial, isLast);
+                if (onStep) { try { onStep(partial, ebComp); } catch (e) {} }
+                if (!isLast) {
+                    const stepMs = IOE.pacing?.getFillCharDelayMs?.() || charDelay;
+                    const extra = /[\s.,!?'-]/.test(str[i]) ? Math.round(stepMs * 0.25) : 0;
+                    IOE.state.lastPacingHeartbeat = Date.now();
+                    await IOE.delay?.(stepMs + extra);
+                }
+            }
+            return true;
+        } catch (e) {
+            return populateCocosEditBox(ebNode, ebComp, str, true);
+        }
+    }
+
+    async function typeInputTxtHuman(textComp, finalTyped) {
+        if (!textComp || typeof textComp.inputTxt !== 'string') return false;
+        const str = String(finalTyped ?? '');
+        const charDelay = IOE.pacing?.getFillCharDelayMs?.() || 0;
+        if (charDelay <= 0 || str.length <= 1) {
+            textComp.inputTxt = str;
+            try { textComp.updateQuestContent?.(); } catch (e) {}
+            return true;
+        }
+        textComp.inputTxt = '';
+        for (let i = 0; i < str.length; i++) {
+            textComp.inputTxt = str.slice(0, i + 1);
+            try { textComp.updateQuestContent?.(); } catch (e) {}
+            if (i < str.length - 1) {
+                const stepMs = IOE.pacing?.getFillCharDelayMs?.() || charDelay;
+                IOE.state.lastPacingHeartbeat = Date.now();
+                await IOE.delay?.(stepMs);
+            }
+        }
+        return true;
     }
 
     /* ================= 3A. DIEN DOAN VAN / MULTI-EDITBOX SOLVER (HANH TINH TIM & DAO KHO BAU) ================= */
@@ -4566,7 +4744,7 @@
 
             const qId = qModel?.questionId ?? null;
             const qKey = String(qId || `ddv:${qPrompt.slice(0, 84)}#${blankLengths.join(',')}|${audioUrl.slice(-28)}|${imageUrl.slice(-28)}`);
-            const cooldownMs = IOE.featureConfigs?.questionMode === 'turbo' ? 700 : 2200;
+            const cooldownMs = IOE.pacing?.getCooldownMs?.() ?? (IOE.featureConfigs?.questionMode === 'turbo' ? 700 : 2200);
             if (!forceRun && IOE.state.lastAnsweredQuestKey === qKey && (Date.now() - (IOE.state.lastAnsweredAt || 0)) < cooldownMs) {
                 return false;
             }
@@ -4615,7 +4793,8 @@
             }
 
             for (let i = 0; i < boxes.length; i++) {
-                populateCocosEditBox(boxes[i].node, boxes[i].eb, vals[i]);
+                await populateCocosEditBoxHuman(boxes[i].node, boxes[i].eb, vals[i]);
+                if (i < boxes.length - 1) await IOE.pacing?.waitFillStep?.('blank');
             }
             // Sync inputTxt for dao-kho-bau / AudioContent / ImageContent without calling updateQuestContent (which resets DienDoanVan!)
             if (textComp && typeof textComp.inputTxt === 'string') {
@@ -4624,7 +4803,8 @@
             IOE.state.lastEngine = 'Cocos2d (DienDoanVan)';
             IOE.toast(`✍️ Đã điền ${boxes.length} ô trống: ${vals.join(' | ')}`, 1500);
 
-            await IOE.delay?.(220);
+            if (IOE.pacing?.waitFillStep) await IOE.pacing.waitFillStep('submit');
+            else await IOE.delay?.(220);
             const submitBtnComp = textComp?.buttons?.find?.(b => b?.btnIdx === 6 && b.node && canTraverseNode(b.node));
             if (submitBtnComp?.node) {
                 await clickCocosNode(submitBtnComp.node);
@@ -4851,10 +5031,12 @@
                 if (slotNode.dataTextCross) continue;
                 if (typeof fsComp.onHandlerChooseTextCross === 'function') fsComp.onHandlerChooseTextCross({ target: wNode, currentTarget: wNode });
                 else await clickCocosNode(wNode);
-                await IOE.delay?.(pacingOn ? 220 : 80);
+                if (IOE.pacing?.waitFillStep) await IOE.pacing.waitFillStep('click');
+                else await IOE.delay?.(pacingOn ? 220 : 80);
                 if (typeof fsComp.onHandlerChooseAnswerCross === 'function') fsComp.onHandlerChooseAnswerCross({ target: slotNode, currentTarget: slotNode });
                 else await clickCocosNode(slotNode);
-                await IOE.delay?.(pacingOn ? 240 : 80);
+                if (IOE.pacing?.waitFillStep) await IOE.pacing.waitFillStep('pair');
+                else await IOE.delay?.(pacingOn ? 240 : 80);
             }
 
             if (pacingOn && IOE.pacing?.waitUntilMinElapsed) {
@@ -5053,14 +5235,14 @@
                 for (let i = 0; i < activeEbs.length; i++) {
                     const eb = activeEbs[i];
                     if (eb.index === undefined) eb.index = i;
-                    populateCocosEditBox(eb.node, eb, vals[i]);
-                    if (typeof ttComp.onEbChange === 'function') {
-                        ttComp.onEbChange(vals[i], eb);
-                    } else {
-                        ttComp.myAns[i] = vals[i];
-                    }
+                    await populateCocosEditBoxHuman(eb.node, eb, vals[i], (partial) => {
+                        if (typeof ttComp.onEbChange === 'function') ttComp.onEbChange(partial, eb);
+                        else ttComp.myAns[i] = partial;
+                    });
+                    if (i < activeEbs.length - 1) await IOE.pacing?.waitFillStep?.('blank');
                 }
-                await IOE.delay?.(180);
+                if (IOE.pacing?.waitFillStep) await IOE.pacing.waitFillStep('submit');
+                else await IOE.delay?.(180);
                 if (typeof ttComp.onClickAnswerFill === 'function') ttComp.onClickAnswerFill();
                 IOE.state.lastAnsweredQuestKey = qKey;
                 IOE.state.lastAnsweredAt = Date.now();
@@ -5097,7 +5279,8 @@
                 for (const blk of clickOrder) {
                     if (typeof ttComp.onClickSort === 'function') ttComp.onClickSort({ currentTarget: blk.node });
                     else await clickCocosNode(blk.node);
-                    await IOE.delay?.(pacingOn ? (240 + Math.floor(Math.random() * 180)) : 90);
+                    if (IOE.pacing?.waitFillStep) await IOE.pacing.waitFillStep('tile');
+                    else await IOE.delay?.(pacingOn ? (240 + Math.floor(Math.random() * 180)) : 90);
                 }
                 if (pacingOn) {
                     await IOE.pacing.waitQuestionReadTime(2600, !!audioUrl);
@@ -5105,7 +5288,8 @@
                         await IOE.pacing.waitUntilMinElapsed(IOE.pacing.getMinExamSeconds(totalQ), 'nộp bài Thi thử');
                     }
                 }
-                await IOE.delay?.(160);
+                if (IOE.pacing?.waitFillStep) await IOE.pacing.waitFillStep('submit');
+                else await IOE.delay?.(160);
                 if (typeof ttComp.onClickAnswerSort === 'function') ttComp.onClickAnswerSort();
                 IOE.state.lastAnsweredQuestKey = qKey;
                 IOE.state.lastAnsweredAt = Date.now();
@@ -5389,11 +5573,13 @@
                 const [n1, n2, label] = pairsToClick[idx];
                 if (rootGame?.isEndGame) break;
                 if (pacingOn) {
+                    const pairBase = Math.max(800, Math.round((IOE.pacing?.getSolveDelayMs?.(false, false) || 2600) * 0.85));
                     if (idx === 0) {
-                        await IOE.delay?.(1800 + Math.floor(Math.random() * 900));
+                        IOE.state.lastPacingHeartbeat = Date.now();
+                        await IOE.delay?.(Math.max(600, Math.round(pairBase * 0.7)));
                     } else {
                         IOE.state.lastPacingHeartbeat = Date.now();
-                        await IOE.delay?.(2400 + Math.floor(Math.random() * 1400));
+                        await IOE.delay?.(pairBase);
                     }
                     if (idx === pairsToClick.length - 1 && IOE.pacing?.waitUntilMinElapsed) {
                         await IOE.pacing.waitUntilMinElapsed(IOE.pacing.getMinExamSeconds(totalPairs), 'đọc bài Ghép Cặp');
@@ -5407,11 +5593,13 @@
                 if (typeof n1.opacity === 'number' && n1.opacity <= 8) continue;
                 if (typeof n2.opacity === 'number' && n2.opacity <= 8) continue;
                 await clickCocosNode(n1);
-                await IOE.delay?.(pacingOn ? (380 + Math.floor(Math.random() * 260)) : 160);
+                if (IOE.pacing?.waitFillStep) await IOE.pacing.waitFillStep('pair');
+                else await IOE.delay?.(pacingOn ? (380 + Math.floor(Math.random() * 260)) : 160);
                 await clickCocosNode(n2);
                 solvedPairs++;
                 IOE.toast(`🧩 Ghép cặp (${solvedPairs}/${pairsToClick.length}): ${label}`, 1200);
-                await IOE.delay?.(pacingOn ? 450 : 260);
+                if (IOE.pacing?.waitFillStep) await IOE.pacing.waitFillStep('click');
+                else await IOE.delay?.(pacingOn ? 450 : 260);
             }
             return solvedPairs > 0;
         } catch (e) {
@@ -5628,7 +5816,8 @@
             const pacingOn = IOE.pacing?.isHumanPacingActive?.();
             for (const block of clickOrder) {
                 await clickCocosNode(block.node);
-                await IOE.delay?.(pacingOn ? (340 + Math.floor(Math.random() * 220)) : 240);
+                if (IOE.pacing?.waitFillStep) await IOE.pacing.waitFillStep('tile');
+                else await IOE.delay?.(pacingOn ? (340 + Math.floor(Math.random() * 220)) : 240);
             }
             if (reorderComp?.listText?.length) {
                 const getUnplaced = () => reorderComp.listText.filter(t => canTraverseNode(t) && (typeof t.opacity !== 'number' || t.opacity > 10));
@@ -6175,7 +6364,7 @@
                 const qKey = String(qId || `${qPrompt.slice(0, 72)}#${qPrompt.slice(-48)}:${qPrompt.length}|${optStrings.join('/').slice(0, 64)}|${mediaSig}`);
 
                 // Anti-double-click cooldown during transition animation for the same question
-                const cooldownMs = IOE.featureConfigs?.questionMode === 'turbo' ? 700 : 2200;
+                const cooldownMs = IOE.pacing?.getCooldownMs?.() ?? (IOE.featureConfigs?.questionMode === 'turbo' ? 700 : 2200);
                 if (!forceRun && IOE.state.lastAnsweredQuestKey === qKey && (Date.now() - (IOE.state.lastAnsweredAt || 0)) < cooldownMs) {
                     return false;
                 }
@@ -6210,12 +6399,12 @@
                         const finalTyped = maxInput > 0
                             ? (IOE.question?.extractMissingLetters ? IOE.question.extractMissingLetters(qPrompt, ansStr, maxInput) : ansStr.slice(0, maxInput))
                             : ansStr;
-                        textComp.inputTxt = finalTyped;
-                        try { textComp.updateQuestContent?.(); } catch (e) {}
-                        IOE.toast(maxInput > 0 ? `✍️ Đã điền đáp án (${finalTyped.length}/${maxInput}): ${finalTyped}` : `✍️ Đã điền đáp án: ${finalTyped}`, 1400);
                         if (maxInput > 0 && finalTyped.length < maxInput) return false;
+                        await typeInputTxtHuman(textComp, finalTyped);
+                        IOE.toast(maxInput > 0 ? `✍️ Đã điền đáp án (${finalTyped.length}/${maxInput}): ${finalTyped}` : `✍️ Đã điền đáp án: ${finalTyped}`, 1400);
                         const submitBtnComp = textComp.buttons?.find?.(b => b.btnIdx === 6 && b.node && canTraverseNode(b.node));
-                        await IOE.delay?.(220);
+                        if (IOE.pacing?.waitFillStep) await IOE.pacing.waitFillStep('submit');
+                        else await IOE.delay?.(220);
                         if (submitBtnComp?.node) {
                             await clickCocosNode(submitBtnComp.node);
                             await IOE.delay?.(80);
@@ -6251,16 +6440,10 @@
                             const finalEbAns = maxInput > 0 && IOE.question?.extractMissingLetters
                                 ? IOE.question.extractMissingLetters(qPrompt, ansStr, maxInput)
                                 : ansStr;
-                            for (const eb of editBoxes) {
-                                eb.comp.string = finalEbAns;
-                                if (eb.comp._impl?._elem) setDomInputValue(eb.comp._impl._elem, finalEbAns);
-                                if (typeof eb.comp._updateStringLabel === 'function') eb.comp._updateStringLabel();
-                                if (cc?.Component?.EventHandler?.emitEvents) {
-                                    if (Array.isArray(eb.comp.textChanged)) cc.Component.EventHandler.emitEvents(eb.comp.textChanged, finalEbAns, eb.comp);
-                                    if (Array.isArray(eb.comp.editingDidEnded)) cc.Component.EventHandler.emitEvents(eb.comp.editingDidEnded, eb.comp);
-                                }
-                                eb.node.emit?.('text-changed', eb.comp);
-                                eb.node.emit?.('editing-did-ended', eb.comp);
+                            for (let eIdx = 0; eIdx < editBoxes.length; eIdx++) {
+                                const eb = editBoxes[eIdx];
+                                await populateCocosEditBoxHuman(eb.node, eb.comp, finalEbAns);
+                                if (eIdx < editBoxes.length - 1) await IOE.pacing?.waitFillStep?.('blank');
                             }
                             IOE.toast(`✍️ Đã điền EditBox: ${finalEbAns}`, 1400);
                             const submitNode = gamePlayComp?.btnSubmit?.node || gamePlayComp?.btnSubmit ||
@@ -6268,7 +6451,8 @@
                                 separateNextNode ||
                                 clickables.find(c => /(submit|answer|trả lời|nộp bài|xác nhận|ok|next)/i.test(c.text + ' ' + c.name))?.node;
                             if (submitNode) {
-                                await IOE.delay?.(250);
+                                if (IOE.pacing?.waitFillStep) await IOE.pacing.waitFillStep('submit');
+                                else await IOE.delay?.(250);
                                 await clickCocosNode(submitNode);
                             }
                             IOE.state.lastAnsweredQuestKey = qKey;
@@ -6400,6 +6584,8 @@
         clickCocosNode,
         typeCanvasString,
         typeIntoCanvas: typeCanvasString,
+        populateCocosEditBoxHuman,
+        typeInputTxtHuman,
         setDomInputValue
     };
 })(__yanz_scope);
@@ -6579,12 +6765,14 @@
         };
     }
 
+    const nativeSetTimeout = IOE.timers?.setTimeout || win.setTimeout.bind(win);
+
     function computeStepDelay() {
+        if (IOE.pacing?.getSolveDelayMs) return IOE.pacing.getSolveDelayMs(false, false);
         const mode = IOE.featureConfigs?.questionMode || 'stealth';
         if (mode === 'turbo') return 220;
-        const cfgDelay = Number(IOE.featureConfigs?.autoDelay || 3000);
-        const floor = IOE.features?.humanPacing !== false ? Math.max(cfgDelay, 2600) : cfgDelay;
-        return Math.round(floor * (0.85 + Math.random() * 0.40));
+        const cfgDelay = Number(IOE.featureConfigs?.solveDelayMs ?? IOE.featureConfigs?.autoDelay ?? 2800);
+        return Math.round(cfgDelay * (0.85 + Math.random() * 0.35));
     }
 
     let isProcessing = false;
@@ -6747,7 +6935,7 @@
                 const canvasSolved = await IOE.canvas.solveCanvasGame(forceRun);
                 if (canvasSolved) {
                     IOE.events?.emit?.('frameSolved', { engine: IOE.state.lastEngine || 'Canvas' });
-                    const settleMs = IOE.featureConfigs?.questionMode === 'turbo' ? 220 : 950;
+                    const settleMs = IOE.pacing?.getSettleDelayMs?.() ?? (IOE.featureConfigs?.questionMode === 'turbo' ? 220 : 950);
                     await IOE.delay(settleMs);
                     return true;
                 }
@@ -6843,9 +7031,13 @@
                 const domMediaSig = `${media.audioUrl.slice(-36)}|${media.imageUrl.slice(-36)}|${(media.optionImageUrls || []).join(',').slice(-48)}`;
                 const qKey = `${rawDomId || 'dom'}::${qText.slice(0, 72)}#${qText.slice(-48)}:${taskOpts.join('|').slice(0, 64)}|${domMediaSig}`;
 
-                const cooldownMs = IOE.featureConfigs?.questionMode === 'turbo' ? 700 : 2200;
+                const cooldownMs = IOE.pacing?.getCooldownMs?.() ?? (IOE.featureConfigs?.questionMode === 'turbo' ? 700 : 2200);
                 if (!forceRun && IOE.state.lastAnsweredQuestKey === qKey && (Date.now() - (IOE.state.lastAnsweredAt || 0)) < cooldownMs) {
                     return false;
+                }
+                if (IOE.state.currentQuestKey !== qKey) {
+                    IOE.state.currentQuestKey = qKey;
+                    IOE.state.questStartedAt = Date.now();
                 }
 
                 let meta = IOE.state.solvedMeta.get(qKey);
@@ -6861,12 +7053,16 @@
                 }
 
                 if (meta?.answer) {
-                    const filled = fillAnswer(meta.answer, scopeRoot === document ? null : scopeRoot, meta);
+                    if (IOE.pacing?.isHumanPacingActive?.()) {
+                        await IOE.pacing.waitQuestionReadTime(qText.length >= 120 ? 3200 : 2600, !!media.audioUrl);
+                    }
+                    const filled = await fillAnswerHuman(meta.answer, scopeRoot === document ? null : scopeRoot, meta);
                     if (filled) {
                         IOE.state.lastAnsweredQuestKey = qKey;
                         IOE.state.lastAnsweredAt = Date.now();
                         if (IOE.features?.autoAnswer) {
-                            await IOE.delay(computeStepDelay());
+                            if (IOE.pacing?.waitFillStep) await IOE.pacing.waitFillStep('submit');
+                            else await IOE.delay(computeStepDelay());
                             clickNextButton(scopeRoot);
                         }
                         return true;
@@ -7124,11 +7320,112 @@
         return false;
     }
 
-    nativeSetInterval(() => { stepOnce(false); }, 1800);
+    async function typeDomInputHuman(inp, val) {
+        if (!inp) return;
+        const str = String(val ?? '');
+        const charDelay = IOE.pacing?.getFillCharDelayMs?.() || 0;
+        if (charDelay <= 0 || str.length <= 1) {
+            setNativeInputValue(inp, str);
+            return;
+        }
+        try { inp.focus?.(); } catch (e) {}
+        setNativeInputValue(inp, '');
+        for (let i = 0; i < str.length; i++) {
+            const ch = str[i];
+            const partial = str.slice(0, i + 1);
+            try { inp.dispatchEvent(new KeyboardEvent('keydown', { key: ch, bubbles: true })); } catch (e) {}
+            setNativeInputValue(inp, partial);
+            try { inp.dispatchEvent(new KeyboardEvent('keyup', { key: ch, bubbles: true })); } catch (e) {}
+            if (i < str.length - 1) {
+                const stepMs = IOE.pacing?.getFillCharDelayMs?.() || charDelay;
+                const extra = /[\s.,!?'-]/.test(ch) ? Math.round(stepMs * 0.25) : 0;
+                IOE.state.lastPacingHeartbeat = Date.now();
+                await IOE.delay(stepMs + extra);
+            }
+        }
+    }
+
+    async function fillAnswerHuman(ans, area = null, meta = null) {
+        if (!ans) return false;
+        const charDelay = IOE.pacing?.getFillCharDelayMs?.() || 0;
+        const pacingOn = IOE.pacing?.isHumanPacingActive?.() || !!IOE.state?._forceFillDelayForTest;
+        if (!pacingOn || charDelay <= 0) {
+            return fillAnswer(ans, area, meta);
+        }
+        const rawAns = String(ans).trim();
+        const cleanAns = stripPrefix(rawAns).toLowerCase();
+        const root = area || document;
+
+        // 1. Word Reordering chips with humanized tile intervals
+        const chips = Array.from(root.querySelectorAll('.word-item, .drag-item, .card-word, .item-reorder, [draggable="true"], [class*="word" i][class*="item" i]'))
+            .filter(isElVisible);
+        if (chips.length >= 2 && (cleanAns.includes(' ') || Array.isArray(meta?.order))) {
+            chips.forEach(c => { delete c.dataset.kwClicked; });
+            let orderedChips = [];
+            if (IOE.canvas?.alignReorderBlocks) {
+                const blkList = chips.map(el => ({ node: el, text: (el.innerText || el.textContent || '').trim() }));
+                orderedChips = IOE.canvas.alignReorderBlocks(blkList, rawAns, meta?.order).map(b => b.node);
+            }
+            if (orderedChips.length >= chips.length) {
+                for (let i = 0; i < orderedChips.length; i++) {
+                    orderedChips[i].dataset.kwClicked = '1';
+                    orderedChips[i].click();
+                    if (i < orderedChips.length - 1) await IOE.pacing?.waitFillStep?.('tile');
+                }
+                IOE.toast('🧩 Đã sắp xếp câu!', 1200);
+                return true;
+            }
+        }
+
+        // 2. Inputs with humanized char-by-char typing
+        const inputs = getEditableInputs(root);
+        if (inputs.length > 0) {
+            if (inputs.length >= 2 && inputs.every(i => Number(i.maxLength) === 1)) {
+                const chars = rawAns.replace(/\s+/g, '').split('');
+                for (let idx = 0; idx < inputs.length && chars[idx] !== undefined; idx++) {
+                    setNativeInputValue(inputs[idx], chars[idx]);
+                    if (idx < inputs.length - 1) await IOE.pacing?.waitFillStep?.('char');
+                }
+                IOE.toast(`✍️ Đã điền ${Math.min(chars.length, inputs.length)} ký tự: ${rawAns}`, 1000);
+                return true;
+            }
+            if (inputs.length >= 2) {
+                const parts = (Array.isArray(meta?.blanks) && meta.blanks.length === inputs.length)
+                    ? meta.blanks.map(s => String(s ?? '').trim())
+                    : (/[|,]/.test(rawAns) ? rawAns.split(/\s*[|,]\s*/).filter(Boolean) : []);
+                if (parts.length === inputs.length) {
+                    for (let idx = 0; idx < inputs.length; idx++) {
+                        await typeDomInputHuman(inputs[idx], parts[idx]);
+                        if (idx < inputs.length - 1) await IOE.pacing?.waitFillStep?.('blank');
+                    }
+                    IOE.toast(`✍️ Đã điền ${inputs.length} chỗ trống!`, 1000);
+                    return true;
+                }
+            }
+            const inp = inputs.find(el => !(el.value || el.textContent)) || inputs[0];
+            if (inp) {
+                await typeDomInputHuman(inp, rawAns);
+                IOE.toast(`✍️ Đã điền: ${rawAns}`, 1000);
+                return true;
+            }
+        }
+        return fillAnswer(ans, area, meta);
+    }
+
+    function scheduleAutoPoll() {
+        const ms = IOE.pacing?.getPollIntervalMs?.() || 1400;
+        nativeSetTimeout(async () => {
+            try { await stepOnce(false); } catch (e) {}
+            scheduleAutoPoll();
+        }, ms);
+    }
+    scheduleAutoPoll();
 
     IOE.auto = {
         stepOnce,
         fillAnswer,
+        fillAnswerHuman,
+        typeDomInputHuman,
         clickNextButton,
         extractGenericDomQuestion,
         getFreezeTicks: () => frozenTickCount
@@ -7373,6 +7670,17 @@
                     width: 100%; text-align: center;
                 }
                 .yanz-btn:hover { filter: brightness(1.15); }
+                .yanz-preset-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; margin: 6px 0 4px; }
+                .yanz-preset-btn {
+                    background: rgba(30,41,59,0.85); border: 1px solid rgba(71,85,105,0.6); color: #cbd5e1;
+                    border-radius: 5px; padding: 4px 2px; font-size: 9.8px; font-weight: 700; cursor: pointer;
+                    transition: all 0.15s ease; text-align: center;
+                }
+                .yanz-preset-btn:hover { border-color: #38bdf8; color: #f8fafc; }
+                .yanz-preset-btn.active {
+                    background: rgba(2,132,199,0.32); border-color: #38bdf8; color: #38bdf8;
+                    box-shadow: 0 0 8px rgba(56,189,248,0.28);
+                }
             </style>
 
             <div id="yanzioe-panel" style="width:320px;max-height:88vh;overflow-y:auto;background:rgba(15,23,42,0.96);backdrop-filter:blur(16px);border:1px solid rgba(56,189,248,0.45);border-radius:12px;box-shadow:0 12px 40px rgba(0,0,0,0.65);color:#f8fafc;">
@@ -7422,6 +7730,18 @@
                         <span>🛡️ Chống quét tốc độ (Human Delay)</span>
                         <input type="checkbox" id="yanz-chk-pacing" ${IOE.features.humanPacing !== false ? 'checked' : ''}>
                     </label>
+                    <div style="padding:5px 0;border-bottom:1px solid rgba(51,65,85,0.4);">
+                        <div style="display:flex;justify-content:space-between;font-size:10.5px;color:#94a3b8;">
+                            <span>⚡ Tốc độ giải / điền nhanh:</span>
+                            <strong id="yanz-preset-badge" style="color:#38bdf8;">Chuẩn chống quét</strong>
+                        </div>
+                        <div class="yanz-preset-row" id="yanz-preset-bar">
+                            <button type="button" class="yanz-preset-btn" data-preset="ultra_safe">🛡️ Chậm+</button>
+                            <button type="button" class="yanz-preset-btn" data-preset="safe">🕵️ Chuẩn</button>
+                            <button type="button" class="yanz-preset-btn" data-preset="fast">🚀 Nhanh</button>
+                            <button type="button" class="yanz-preset-btn" data-preset="turbo">⚡ Turbo</button>
+                        </div>
+                    </div>
                     <label class="yanz-toggle-row">
                         <span>Mèo cưng Oneko dạo bước</span>
                         <input type="checkbox" id="yanz-chk-oneko" ${IOE.features.oneko ? 'checked' : ''}>
@@ -7442,8 +7762,11 @@
                     <div style="font-size:11px;color:#94a3b8;margin-bottom:3px;">Nhà cung cấp AI giải bài:</div>
                     <select id="yanz-sel-provider" class="yanz-input" style="cursor:pointer;padding:5px;">
                         <option value="gemini" ${(!IOE.featureConfigs?.aiProvider || IOE.featureConfigs?.aiProvider === 'gemini') ? 'selected' : ''}>🌟 Google Gemini 2.5 Flash (Chuẩn &amp; Free)</option>
-                        <option value="groq" ${IOE.featureConfigs?.aiProvider === 'groq' ? 'selected' : ''}>⚡ Groq (Llama 3.3 70B - Siêu nhanh)</option>
+                        <option value="groq" ${IOE.featureConfigs?.aiProvider === 'groq' ? 'selected' : ''}>⚡ Groq (Llama 3.3 / Whisper Audio)</option>
                         <option value="openrouter" ${IOE.featureConfigs?.aiProvider === 'openrouter' ? 'selected' : ''}>🚀 OpenRouter (Auto Free Models)</option>
+                        <option value="deepseek" ${IOE.featureConfigs?.aiProvider === 'deepseek' ? 'selected' : ''}>🧠 DeepSeek (sk-...)</option>
+                        <option value="cerebras" ${IOE.featureConfigs?.aiProvider === 'cerebras' ? 'selected' : ''}>🔥 Cerebras (csk-...)</option>
+                        <option value="nvidia" ${IOE.featureConfigs?.aiProvider === 'nvidia' ? 'selected' : ''}>💚 NVIDIA NIM (nvapi-...)</option>
                     </select>
 
                     <div style="font-size:11px;color:#94a3b8;margin-top:8px;margin-bottom:3px;">API Key (AIzaSy... / gsk_... / sk-or-...):</div>
@@ -7454,15 +7777,38 @@
                     </div>
                     <div id="yanz-ai-test-msg" style="font-size:10.5px;margin-top:5px;color:#94a3b8;"></div>
 
-                    <div style="font-size:11px;color:#94a3b8;margin-top:8px;margin-bottom:3px;">
-                        Độ trễ điền đáp án: <strong id="yanz-delay-val" style="color:#38bdf8;">${((IOE.featureConfigs?.autoDelay || 1400) / 1000).toFixed(1)}s</strong>
+                    <div style="margin-top:9px;padding:7px 8px;background:rgba(30,41,59,0.55);border:1px solid rgba(56,189,248,0.22);border-radius:7px;">
+                        <div style="font-size:10.8px;color:#cbd5e1;font-weight:700;margin-bottom:4px;">🎛️ Chỉnh tốc độ giải &amp; điền chống quét</div>
+                        <div class="yanz-preset-row" id="yanz-preset-bar-settings">
+                            <button type="button" class="yanz-preset-btn" data-preset="ultra_safe">🛡️ Chậm+</button>
+                            <button type="button" class="yanz-preset-btn" data-preset="safe">🕵️ Chuẩn</button>
+                            <button type="button" class="yanz-preset-btn" data-preset="fast">🚀 Nhanh</button>
+                            <button type="button" class="yanz-preset-btn" data-preset="turbo">⚡ Turbo</button>
+                        </div>
+
+                        <div style="font-size:10.8px;color:#94a3b8;margin-top:7px;margin-bottom:2px;display:flex;justify-content:space-between;">
+                            <span>⏱ Tốc độ giải (chờ/câu):</span>
+                            <strong id="yanz-delay-val" style="color:#38bdf8;">${((IOE.featureConfigs?.solveDelayMs ?? IOE.featureConfigs?.autoDelay ?? 2800) / 1000).toFixed(1)}s</strong>
+                        </div>
+                        <input type="range" id="yanz-rng-delay" min="300" max="10000" step="100" value="${IOE.featureConfigs?.solveDelayMs ?? IOE.featureConfigs?.autoDelay ?? 2800}" style="width:100%;accent-color:#38bdf8;cursor:pointer;">
+                        <div style="display:flex;justify-content:space-between;font-size:9.3px;color:#64748b;margin-top:-2px;">
+                            <span>Nhanh (0.3s)</span><span id="yanz-solve-desc" style="color:#7dd3fc;">Chuẩn chống quét</span><span>Chậm (10s)</span>
+                        </div>
+
+                        <div style="font-size:10.8px;color:#94a3b8;margin-top:8px;margin-bottom:2px;display:flex;justify-content:space-between;">
+                            <span>⌨️ Tốc độ điền / gõ phím:</span>
+                            <strong id="yanz-fill-val" style="color:#4ade80;">${Number(IOE.featureConfigs?.fillDelayMs ?? 95)}ms</strong>
+                        </div>
+                        <input type="range" id="yanz-rng-fill" min="0" max="350" step="5" value="${Number(IOE.featureConfigs?.fillDelayMs ?? 95)}" style="width:100%;accent-color:#4ade80;cursor:pointer;">
+                        <div style="display:flex;justify-content:space-between;font-size:9.3px;color:#64748b;margin-top:-2px;">
+                            <span>Tức thì (0ms)</span><span id="yanz-fill-desc" style="color:#86efac;">Gõ tự nhiên</span><span>Chậm (350ms)</span>
+                        </div>
                     </div>
-                    <input type="range" id="yanz-rng-delay" min="300" max="4000" step="100" value="${IOE.featureConfigs?.autoDelay || 1400}" style="width:100%;accent-color:#38bdf8;cursor:pointer;">
 
                     <div style="font-size:11px;color:#94a3b8;margin-top:8px;margin-bottom:3px;">Chế độ hoạt động:</div>
                     <select id="yanz-sel-mode" class="yanz-input" style="cursor:pointer;padding:5px;">
-                        <option value="stealth" ${IOE.featureConfigs?.questionMode === 'stealth' ? 'selected' : ''}>🕵️ Stealth (Trễ ngẫu nhiên tự nhiên)</option>
-                        <option value="turbo" ${IOE.featureConfigs?.questionMode === 'turbo' ? 'selected' : ''}>⚡ Turbo (Siêu tốc ~0.2s)</option>
+                        <option value="stealth" ${IOE.featureConfigs?.questionMode === 'stealth' ? 'selected' : ''}>🕵️ Stealth (Kiểm 2-3 lượt + Trễ tự nhiên)</option>
+                        <option value="turbo" ${IOE.featureConfigs?.questionMode === 'turbo' ? 'selected' : ''}>⚡ Turbo (1 lượt + Điền tức thì)</option>
                     </select>
                 </div>
 
@@ -7542,6 +7888,19 @@
         }
         refreshStatusStats();
 
+        function describeSolveSpeed(ms) {
+            if (ms <= 700) return 'Siêu nhanh';
+            if (ms <= 1600) return 'Nhanh vừa';
+            if (ms <= 3800) return 'Chuẩn chống quét';
+            return 'Chậm siêu an toàn';
+        }
+        function describeFillSpeed(ms) {
+            if (ms <= 0) return 'Điền tức thì';
+            if (ms <= 55) return 'Gõ nhanh';
+            if (ms <= 130) return 'Gõ tự nhiên';
+            return 'Gõ chậm chống quét';
+        }
+
         function syncUIWithState() {
             const mapChk = [
                 ['yanz-chk-auto', 'autoAnswer'],
@@ -7562,12 +7921,30 @@
             if (selProv && IOE.featureConfigs.aiProvider) selProv.value = IOE.featureConfigs.aiProvider;
             const selMode = document.getElementById('yanz-sel-mode');
             if (selMode && IOE.featureConfigs.questionMode) selMode.value = IOE.featureConfigs.questionMode;
+
+            const solveMs = Number(IOE.featureConfigs.solveDelayMs ?? IOE.featureConfigs.autoDelay ?? 2800);
             const rngDelay = document.getElementById('yanz-rng-delay');
             const delayVal = document.getElementById('yanz-delay-val');
-            if (rngDelay && IOE.featureConfigs.autoDelay) {
-                rngDelay.value = IOE.featureConfigs.autoDelay;
-                if (delayVal) delayVal.innerText = `${(IOE.featureConfigs.autoDelay / 1000).toFixed(1)}s`;
-            }
+            const solveDesc = document.getElementById('yanz-solve-desc');
+            if (rngDelay) rngDelay.value = solveMs;
+            if (delayVal) delayVal.innerText = `${(solveMs / 1000).toFixed(1)}s`;
+            if (solveDesc) solveDesc.innerText = describeSolveSpeed(solveMs);
+
+            const fillMs = Number(IOE.featureConfigs.fillDelayMs ?? 95);
+            const rngFill = document.getElementById('yanz-rng-fill');
+            const fillVal = document.getElementById('yanz-fill-val');
+            const fillDesc = document.getElementById('yanz-fill-desc');
+            if (rngFill) rngFill.value = fillMs;
+            if (fillVal) fillVal.innerText = fillMs <= 0 ? '0ms' : `${fillMs}ms/kt`;
+            if (fillDesc) fillDesc.innerText = describeFillSpeed(fillMs);
+
+            const curPreset = IOE.featureConfigs.speedPreset || (IOE.featureConfigs.questionMode === 'turbo' ? 'turbo' : 'custom');
+            const badge = document.getElementById('yanz-preset-badge');
+            const pInfo = IOE.pacing?.SPEED_PRESETS?.[curPreset];
+            if (badge) badge.innerText = pInfo ? pInfo.label : `${(solveMs / 1000).toFixed(1)}s / ${fillMs}ms`;
+            root.querySelectorAll('.yanz-preset-btn').forEach(btn => {
+                btn.classList.toggle('active', btn.dataset.preset === curPreset);
+            });
         }
         syncUIWithStateRef = syncUIWithState;
         syncUIWithState();
@@ -7683,15 +8060,42 @@
             IOE.featureConfigs.aiProvider = e.target.value; saveAllConfigs();
         });
         document.getElementById('yanz-sel-mode')?.addEventListener('change', (e) => {
-            IOE.featureConfigs.questionMode = e.target.value; saveAllConfigs();
-            IOE.toast(`Chế độ: ${e.target.value}`, 1000);
+            const mode = e.target.value;
+            IOE.featureConfigs.questionMode = mode;
+            if (mode === 'turbo') {
+                IOE.pacing?.applySpeedPreset?.('turbo');
+            } else if (IOE.featureConfigs.speedPreset === 'turbo') {
+                IOE.pacing?.applySpeedPreset?.('safe');
+            }
+            syncUIWithState();
+            saveAllConfigs();
+            IOE.toast(mode === 'turbo' ? '⚡ Chế độ Turbo (Điền tức thì)' : '🕵️ Chế độ Stealth (Chống quét + Kiểm 2-3 lượt)', 1200);
         });
         document.getElementById('yanz-rng-delay')?.addEventListener('input', (e) => {
             const v = parseInt(e.target.value, 10);
+            IOE.featureConfigs.solveDelayMs = v;
             IOE.featureConfigs.autoDelay = v;
-            const dv = document.getElementById('yanz-delay-val');
-            if (dv) dv.innerText = `${(v / 1000).toFixed(1)}s`;
+            IOE.featureConfigs.speedPreset = 'custom';
+            syncUIWithState();
             saveAllConfigs();
+        });
+        document.getElementById('yanz-rng-fill')?.addEventListener('input', (e) => {
+            const v = parseInt(e.target.value, 10);
+            IOE.featureConfigs.fillDelayMs = v;
+            IOE.featureConfigs.speedPreset = 'custom';
+            syncUIWithState();
+            saveAllConfigs();
+        });
+        root.querySelectorAll('.yanz-preset-btn').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const preset = btn.dataset.preset;
+                const applied = IOE.pacing?.applySpeedPreset?.(preset);
+                if (applied) {
+                    syncUIWithState();
+                    saveAllConfigs();
+                    IOE.toast(`🎛️ ${applied.label}: giải ${(applied.solveDelayMs / 1000).toFixed(1)}s • điền ${applied.fillDelayMs}ms`, 1400);
+                }
+            });
         });
 
         document.getElementById('yanz-chk-auto')?.addEventListener('change', (e) => {

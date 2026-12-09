@@ -234,6 +234,17 @@
                     width: 100%; text-align: center;
                 }
                 .yanz-btn:hover { filter: brightness(1.15); }
+                .yanz-preset-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; margin: 6px 0 4px; }
+                .yanz-preset-btn {
+                    background: rgba(30,41,59,0.85); border: 1px solid rgba(71,85,105,0.6); color: #cbd5e1;
+                    border-radius: 5px; padding: 4px 2px; font-size: 9.8px; font-weight: 700; cursor: pointer;
+                    transition: all 0.15s ease; text-align: center;
+                }
+                .yanz-preset-btn:hover { border-color: #38bdf8; color: #f8fafc; }
+                .yanz-preset-btn.active {
+                    background: rgba(2,132,199,0.32); border-color: #38bdf8; color: #38bdf8;
+                    box-shadow: 0 0 8px rgba(56,189,248,0.28);
+                }
             </style>
 
             <div id="yanzioe-panel" style="width:320px;max-height:88vh;overflow-y:auto;background:rgba(15,23,42,0.96);backdrop-filter:blur(16px);border:1px solid rgba(56,189,248,0.45);border-radius:12px;box-shadow:0 12px 40px rgba(0,0,0,0.65);color:#f8fafc;">
@@ -283,6 +294,18 @@
                         <span>🛡️ Chống quét tốc độ (Human Delay)</span>
                         <input type="checkbox" id="yanz-chk-pacing" ${IOE.features.humanPacing !== false ? 'checked' : ''}>
                     </label>
+                    <div style="padding:5px 0;border-bottom:1px solid rgba(51,65,85,0.4);">
+                        <div style="display:flex;justify-content:space-between;font-size:10.5px;color:#94a3b8;">
+                            <span>⚡ Tốc độ giải / điền nhanh:</span>
+                            <strong id="yanz-preset-badge" style="color:#38bdf8;">Chuẩn chống quét</strong>
+                        </div>
+                        <div class="yanz-preset-row" id="yanz-preset-bar">
+                            <button type="button" class="yanz-preset-btn" data-preset="ultra_safe">🛡️ Chậm+</button>
+                            <button type="button" class="yanz-preset-btn" data-preset="safe">🕵️ Chuẩn</button>
+                            <button type="button" class="yanz-preset-btn" data-preset="fast">🚀 Nhanh</button>
+                            <button type="button" class="yanz-preset-btn" data-preset="turbo">⚡ Turbo</button>
+                        </div>
+                    </div>
                     <label class="yanz-toggle-row">
                         <span>Mèo cưng Oneko dạo bước</span>
                         <input type="checkbox" id="yanz-chk-oneko" ${IOE.features.oneko ? 'checked' : ''}>
@@ -303,8 +326,11 @@
                     <div style="font-size:11px;color:#94a3b8;margin-bottom:3px;">Nhà cung cấp AI giải bài:</div>
                     <select id="yanz-sel-provider" class="yanz-input" style="cursor:pointer;padding:5px;">
                         <option value="gemini" ${(!IOE.featureConfigs?.aiProvider || IOE.featureConfigs?.aiProvider === 'gemini') ? 'selected' : ''}>🌟 Google Gemini 2.5 Flash (Chuẩn &amp; Free)</option>
-                        <option value="groq" ${IOE.featureConfigs?.aiProvider === 'groq' ? 'selected' : ''}>⚡ Groq (Llama 3.3 70B - Siêu nhanh)</option>
+                        <option value="groq" ${IOE.featureConfigs?.aiProvider === 'groq' ? 'selected' : ''}>⚡ Groq (Llama 3.3 / Whisper Audio)</option>
                         <option value="openrouter" ${IOE.featureConfigs?.aiProvider === 'openrouter' ? 'selected' : ''}>🚀 OpenRouter (Auto Free Models)</option>
+                        <option value="deepseek" ${IOE.featureConfigs?.aiProvider === 'deepseek' ? 'selected' : ''}>🧠 DeepSeek (sk-...)</option>
+                        <option value="cerebras" ${IOE.featureConfigs?.aiProvider === 'cerebras' ? 'selected' : ''}>🔥 Cerebras (csk-...)</option>
+                        <option value="nvidia" ${IOE.featureConfigs?.aiProvider === 'nvidia' ? 'selected' : ''}>💚 NVIDIA NIM (nvapi-...)</option>
                     </select>
 
                     <div style="font-size:11px;color:#94a3b8;margin-top:8px;margin-bottom:3px;">API Key (AIzaSy... / gsk_... / sk-or-...):</div>
@@ -315,15 +341,38 @@
                     </div>
                     <div id="yanz-ai-test-msg" style="font-size:10.5px;margin-top:5px;color:#94a3b8;"></div>
 
-                    <div style="font-size:11px;color:#94a3b8;margin-top:8px;margin-bottom:3px;">
-                        Độ trễ điền đáp án: <strong id="yanz-delay-val" style="color:#38bdf8;">${((IOE.featureConfigs?.autoDelay || 1400) / 1000).toFixed(1)}s</strong>
+                    <div style="margin-top:9px;padding:7px 8px;background:rgba(30,41,59,0.55);border:1px solid rgba(56,189,248,0.22);border-radius:7px;">
+                        <div style="font-size:10.8px;color:#cbd5e1;font-weight:700;margin-bottom:4px;">🎛️ Chỉnh tốc độ giải &amp; điền chống quét</div>
+                        <div class="yanz-preset-row" id="yanz-preset-bar-settings">
+                            <button type="button" class="yanz-preset-btn" data-preset="ultra_safe">🛡️ Chậm+</button>
+                            <button type="button" class="yanz-preset-btn" data-preset="safe">🕵️ Chuẩn</button>
+                            <button type="button" class="yanz-preset-btn" data-preset="fast">🚀 Nhanh</button>
+                            <button type="button" class="yanz-preset-btn" data-preset="turbo">⚡ Turbo</button>
+                        </div>
+
+                        <div style="font-size:10.8px;color:#94a3b8;margin-top:7px;margin-bottom:2px;display:flex;justify-content:space-between;">
+                            <span>⏱ Tốc độ giải (chờ/câu):</span>
+                            <strong id="yanz-delay-val" style="color:#38bdf8;">${((IOE.featureConfigs?.solveDelayMs ?? IOE.featureConfigs?.autoDelay ?? 2800) / 1000).toFixed(1)}s</strong>
+                        </div>
+                        <input type="range" id="yanz-rng-delay" min="300" max="10000" step="100" value="${IOE.featureConfigs?.solveDelayMs ?? IOE.featureConfigs?.autoDelay ?? 2800}" style="width:100%;accent-color:#38bdf8;cursor:pointer;">
+                        <div style="display:flex;justify-content:space-between;font-size:9.3px;color:#64748b;margin-top:-2px;">
+                            <span>Nhanh (0.3s)</span><span id="yanz-solve-desc" style="color:#7dd3fc;">Chuẩn chống quét</span><span>Chậm (10s)</span>
+                        </div>
+
+                        <div style="font-size:10.8px;color:#94a3b8;margin-top:8px;margin-bottom:2px;display:flex;justify-content:space-between;">
+                            <span>⌨️ Tốc độ điền / gõ phím:</span>
+                            <strong id="yanz-fill-val" style="color:#4ade80;">${Number(IOE.featureConfigs?.fillDelayMs ?? 95)}ms</strong>
+                        </div>
+                        <input type="range" id="yanz-rng-fill" min="0" max="350" step="5" value="${Number(IOE.featureConfigs?.fillDelayMs ?? 95)}" style="width:100%;accent-color:#4ade80;cursor:pointer;">
+                        <div style="display:flex;justify-content:space-between;font-size:9.3px;color:#64748b;margin-top:-2px;">
+                            <span>Tức thì (0ms)</span><span id="yanz-fill-desc" style="color:#86efac;">Gõ tự nhiên</span><span>Chậm (350ms)</span>
+                        </div>
                     </div>
-                    <input type="range" id="yanz-rng-delay" min="300" max="4000" step="100" value="${IOE.featureConfigs?.autoDelay || 1400}" style="width:100%;accent-color:#38bdf8;cursor:pointer;">
 
                     <div style="font-size:11px;color:#94a3b8;margin-top:8px;margin-bottom:3px;">Chế độ hoạt động:</div>
                     <select id="yanz-sel-mode" class="yanz-input" style="cursor:pointer;padding:5px;">
-                        <option value="stealth" ${IOE.featureConfigs?.questionMode === 'stealth' ? 'selected' : ''}>🕵️ Stealth (Trễ ngẫu nhiên tự nhiên)</option>
-                        <option value="turbo" ${IOE.featureConfigs?.questionMode === 'turbo' ? 'selected' : ''}>⚡ Turbo (Siêu tốc ~0.2s)</option>
+                        <option value="stealth" ${IOE.featureConfigs?.questionMode === 'stealth' ? 'selected' : ''}>🕵️ Stealth (Kiểm 2-3 lượt + Trễ tự nhiên)</option>
+                        <option value="turbo" ${IOE.featureConfigs?.questionMode === 'turbo' ? 'selected' : ''}>⚡ Turbo (1 lượt + Điền tức thì)</option>
                     </select>
                 </div>
 
@@ -403,6 +452,19 @@
         }
         refreshStatusStats();
 
+        function describeSolveSpeed(ms) {
+            if (ms <= 700) return 'Siêu nhanh';
+            if (ms <= 1600) return 'Nhanh vừa';
+            if (ms <= 3800) return 'Chuẩn chống quét';
+            return 'Chậm siêu an toàn';
+        }
+        function describeFillSpeed(ms) {
+            if (ms <= 0) return 'Điền tức thì';
+            if (ms <= 55) return 'Gõ nhanh';
+            if (ms <= 130) return 'Gõ tự nhiên';
+            return 'Gõ chậm chống quét';
+        }
+
         function syncUIWithState() {
             const mapChk = [
                 ['yanz-chk-auto', 'autoAnswer'],
@@ -423,12 +485,30 @@
             if (selProv && IOE.featureConfigs.aiProvider) selProv.value = IOE.featureConfigs.aiProvider;
             const selMode = document.getElementById('yanz-sel-mode');
             if (selMode && IOE.featureConfigs.questionMode) selMode.value = IOE.featureConfigs.questionMode;
+
+            const solveMs = Number(IOE.featureConfigs.solveDelayMs ?? IOE.featureConfigs.autoDelay ?? 2800);
             const rngDelay = document.getElementById('yanz-rng-delay');
             const delayVal = document.getElementById('yanz-delay-val');
-            if (rngDelay && IOE.featureConfigs.autoDelay) {
-                rngDelay.value = IOE.featureConfigs.autoDelay;
-                if (delayVal) delayVal.innerText = `${(IOE.featureConfigs.autoDelay / 1000).toFixed(1)}s`;
-            }
+            const solveDesc = document.getElementById('yanz-solve-desc');
+            if (rngDelay) rngDelay.value = solveMs;
+            if (delayVal) delayVal.innerText = `${(solveMs / 1000).toFixed(1)}s`;
+            if (solveDesc) solveDesc.innerText = describeSolveSpeed(solveMs);
+
+            const fillMs = Number(IOE.featureConfigs.fillDelayMs ?? 95);
+            const rngFill = document.getElementById('yanz-rng-fill');
+            const fillVal = document.getElementById('yanz-fill-val');
+            const fillDesc = document.getElementById('yanz-fill-desc');
+            if (rngFill) rngFill.value = fillMs;
+            if (fillVal) fillVal.innerText = fillMs <= 0 ? '0ms' : `${fillMs}ms/kt`;
+            if (fillDesc) fillDesc.innerText = describeFillSpeed(fillMs);
+
+            const curPreset = IOE.featureConfigs.speedPreset || (IOE.featureConfigs.questionMode === 'turbo' ? 'turbo' : 'custom');
+            const badge = document.getElementById('yanz-preset-badge');
+            const pInfo = IOE.pacing?.SPEED_PRESETS?.[curPreset];
+            if (badge) badge.innerText = pInfo ? pInfo.label : `${(solveMs / 1000).toFixed(1)}s / ${fillMs}ms`;
+            root.querySelectorAll('.yanz-preset-btn').forEach(btn => {
+                btn.classList.toggle('active', btn.dataset.preset === curPreset);
+            });
         }
         syncUIWithStateRef = syncUIWithState;
         syncUIWithState();
@@ -544,15 +624,42 @@
             IOE.featureConfigs.aiProvider = e.target.value; saveAllConfigs();
         });
         document.getElementById('yanz-sel-mode')?.addEventListener('change', (e) => {
-            IOE.featureConfigs.questionMode = e.target.value; saveAllConfigs();
-            IOE.toast(`Chế độ: ${e.target.value}`, 1000);
+            const mode = e.target.value;
+            IOE.featureConfigs.questionMode = mode;
+            if (mode === 'turbo') {
+                IOE.pacing?.applySpeedPreset?.('turbo');
+            } else if (IOE.featureConfigs.speedPreset === 'turbo') {
+                IOE.pacing?.applySpeedPreset?.('safe');
+            }
+            syncUIWithState();
+            saveAllConfigs();
+            IOE.toast(mode === 'turbo' ? '⚡ Chế độ Turbo (Điền tức thì)' : '🕵️ Chế độ Stealth (Chống quét + Kiểm 2-3 lượt)', 1200);
         });
         document.getElementById('yanz-rng-delay')?.addEventListener('input', (e) => {
             const v = parseInt(e.target.value, 10);
+            IOE.featureConfigs.solveDelayMs = v;
             IOE.featureConfigs.autoDelay = v;
-            const dv = document.getElementById('yanz-delay-val');
-            if (dv) dv.innerText = `${(v / 1000).toFixed(1)}s`;
+            IOE.featureConfigs.speedPreset = 'custom';
+            syncUIWithState();
             saveAllConfigs();
+        });
+        document.getElementById('yanz-rng-fill')?.addEventListener('input', (e) => {
+            const v = parseInt(e.target.value, 10);
+            IOE.featureConfigs.fillDelayMs = v;
+            IOE.featureConfigs.speedPreset = 'custom';
+            syncUIWithState();
+            saveAllConfigs();
+        });
+        root.querySelectorAll('.yanz-preset-btn').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const preset = btn.dataset.preset;
+                const applied = IOE.pacing?.applySpeedPreset?.(preset);
+                if (applied) {
+                    syncUIWithState();
+                    saveAllConfigs();
+                    IOE.toast(`🎛️ ${applied.label}: giải ${(applied.solveDelayMs / 1000).toFixed(1)}s • điền ${applied.fillDelayMs}ms`, 1400);
+                }
+            });
         });
 
         document.getElementById('yanz-chk-auto')?.addEventListener('change', (e) => {

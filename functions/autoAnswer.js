@@ -33,12 +33,14 @@
         };
     }
 
+    const nativeSetTimeout = IOE.timers?.setTimeout || win.setTimeout.bind(win);
+
     function computeStepDelay() {
+        if (IOE.pacing?.getSolveDelayMs) return IOE.pacing.getSolveDelayMs(false, false);
         const mode = IOE.featureConfigs?.questionMode || 'stealth';
         if (mode === 'turbo') return 220;
-        const cfgDelay = Number(IOE.featureConfigs?.autoDelay || 3000);
-        const floor = IOE.features?.humanPacing !== false ? Math.max(cfgDelay, 2600) : cfgDelay;
-        return Math.round(floor * (0.85 + Math.random() * 0.40));
+        const cfgDelay = Number(IOE.featureConfigs?.solveDelayMs ?? IOE.featureConfigs?.autoDelay ?? 2800);
+        return Math.round(cfgDelay * (0.85 + Math.random() * 0.35));
     }
 
     let isProcessing = false;
@@ -201,7 +203,7 @@
                 const canvasSolved = await IOE.canvas.solveCanvasGame(forceRun);
                 if (canvasSolved) {
                     IOE.events?.emit?.('frameSolved', { engine: IOE.state.lastEngine || 'Canvas' });
-                    const settleMs = IOE.featureConfigs?.questionMode === 'turbo' ? 220 : 950;
+                    const settleMs = IOE.pacing?.getSettleDelayMs?.() ?? (IOE.featureConfigs?.questionMode === 'turbo' ? 220 : 950);
                     await IOE.delay(settleMs);
                     return true;
                 }
@@ -297,9 +299,13 @@
                 const domMediaSig = `${media.audioUrl.slice(-36)}|${media.imageUrl.slice(-36)}|${(media.optionImageUrls || []).join(',').slice(-48)}`;
                 const qKey = `${rawDomId || 'dom'}::${qText.slice(0, 72)}#${qText.slice(-48)}:${taskOpts.join('|').slice(0, 64)}|${domMediaSig}`;
 
-                const cooldownMs = IOE.featureConfigs?.questionMode === 'turbo' ? 700 : 2200;
+                const cooldownMs = IOE.pacing?.getCooldownMs?.() ?? (IOE.featureConfigs?.questionMode === 'turbo' ? 700 : 2200);
                 if (!forceRun && IOE.state.lastAnsweredQuestKey === qKey && (Date.now() - (IOE.state.lastAnsweredAt || 0)) < cooldownMs) {
                     return false;
+                }
+                if (IOE.state.currentQuestKey !== qKey) {
+                    IOE.state.currentQuestKey = qKey;
+                    IOE.state.questStartedAt = Date.now();
                 }
 
                 let meta = IOE.state.solvedMeta.get(qKey);
@@ -315,12 +321,16 @@
                 }
 
                 if (meta?.answer) {
-                    const filled = fillAnswer(meta.answer, scopeRoot === document ? null : scopeRoot, meta);
+                    if (IOE.pacing?.isHumanPacingActive?.()) {
+                        await IOE.pacing.waitQuestionReadTime(qText.length >= 120 ? 3200 : 2600, !!media.audioUrl);
+                    }
+                    const filled = await fillAnswerHuman(meta.answer, scopeRoot === document ? null : scopeRoot, meta);
                     if (filled) {
                         IOE.state.lastAnsweredQuestKey = qKey;
                         IOE.state.lastAnsweredAt = Date.now();
                         if (IOE.features?.autoAnswer) {
-                            await IOE.delay(computeStepDelay());
+                            if (IOE.pacing?.waitFillStep) await IOE.pacing.waitFillStep('submit');
+                            else await IOE.delay(computeStepDelay());
                             clickNextButton(scopeRoot);
                         }
                         return true;
@@ -578,11 +588,112 @@
         return false;
     }
 
-    nativeSetInterval(() => { stepOnce(false); }, 1800);
+    async function typeDomInputHuman(inp, val) {
+        if (!inp) return;
+        const str = String(val ?? '');
+        const charDelay = IOE.pacing?.getFillCharDelayMs?.() || 0;
+        if (charDelay <= 0 || str.length <= 1) {
+            setNativeInputValue(inp, str);
+            return;
+        }
+        try { inp.focus?.(); } catch (e) {}
+        setNativeInputValue(inp, '');
+        for (let i = 0; i < str.length; i++) {
+            const ch = str[i];
+            const partial = str.slice(0, i + 1);
+            try { inp.dispatchEvent(new KeyboardEvent('keydown', { key: ch, bubbles: true })); } catch (e) {}
+            setNativeInputValue(inp, partial);
+            try { inp.dispatchEvent(new KeyboardEvent('keyup', { key: ch, bubbles: true })); } catch (e) {}
+            if (i < str.length - 1) {
+                const stepMs = IOE.pacing?.getFillCharDelayMs?.() || charDelay;
+                const extra = /[\s.,!?'-]/.test(ch) ? Math.round(stepMs * 0.25) : 0;
+                IOE.state.lastPacingHeartbeat = Date.now();
+                await IOE.delay(stepMs + extra);
+            }
+        }
+    }
+
+    async function fillAnswerHuman(ans, area = null, meta = null) {
+        if (!ans) return false;
+        const charDelay = IOE.pacing?.getFillCharDelayMs?.() || 0;
+        const pacingOn = IOE.pacing?.isHumanPacingActive?.() || !!IOE.state?._forceFillDelayForTest;
+        if (!pacingOn || charDelay <= 0) {
+            return fillAnswer(ans, area, meta);
+        }
+        const rawAns = String(ans).trim();
+        const cleanAns = stripPrefix(rawAns).toLowerCase();
+        const root = area || document;
+
+        // 1. Word Reordering chips with humanized tile intervals
+        const chips = Array.from(root.querySelectorAll('.word-item, .drag-item, .card-word, .item-reorder, [draggable="true"], [class*="word" i][class*="item" i]'))
+            .filter(isElVisible);
+        if (chips.length >= 2 && (cleanAns.includes(' ') || Array.isArray(meta?.order))) {
+            chips.forEach(c => { delete c.dataset.kwClicked; });
+            let orderedChips = [];
+            if (IOE.canvas?.alignReorderBlocks) {
+                const blkList = chips.map(el => ({ node: el, text: (el.innerText || el.textContent || '').trim() }));
+                orderedChips = IOE.canvas.alignReorderBlocks(blkList, rawAns, meta?.order).map(b => b.node);
+            }
+            if (orderedChips.length >= chips.length) {
+                for (let i = 0; i < orderedChips.length; i++) {
+                    orderedChips[i].dataset.kwClicked = '1';
+                    orderedChips[i].click();
+                    if (i < orderedChips.length - 1) await IOE.pacing?.waitFillStep?.('tile');
+                }
+                IOE.toast('🧩 Đã sắp xếp câu!', 1200);
+                return true;
+            }
+        }
+
+        // 2. Inputs with humanized char-by-char typing
+        const inputs = getEditableInputs(root);
+        if (inputs.length > 0) {
+            if (inputs.length >= 2 && inputs.every(i => Number(i.maxLength) === 1)) {
+                const chars = rawAns.replace(/\s+/g, '').split('');
+                for (let idx = 0; idx < inputs.length && chars[idx] !== undefined; idx++) {
+                    setNativeInputValue(inputs[idx], chars[idx]);
+                    if (idx < inputs.length - 1) await IOE.pacing?.waitFillStep?.('char');
+                }
+                IOE.toast(`✍️ Đã điền ${Math.min(chars.length, inputs.length)} ký tự: ${rawAns}`, 1000);
+                return true;
+            }
+            if (inputs.length >= 2) {
+                const parts = (Array.isArray(meta?.blanks) && meta.blanks.length === inputs.length)
+                    ? meta.blanks.map(s => String(s ?? '').trim())
+                    : (/[|,]/.test(rawAns) ? rawAns.split(/\s*[|,]\s*/).filter(Boolean) : []);
+                if (parts.length === inputs.length) {
+                    for (let idx = 0; idx < inputs.length; idx++) {
+                        await typeDomInputHuman(inputs[idx], parts[idx]);
+                        if (idx < inputs.length - 1) await IOE.pacing?.waitFillStep?.('blank');
+                    }
+                    IOE.toast(`✍️ Đã điền ${inputs.length} chỗ trống!`, 1000);
+                    return true;
+                }
+            }
+            const inp = inputs.find(el => !(el.value || el.textContent)) || inputs[0];
+            if (inp) {
+                await typeDomInputHuman(inp, rawAns);
+                IOE.toast(`✍️ Đã điền: ${rawAns}`, 1000);
+                return true;
+            }
+        }
+        return fillAnswer(ans, area, meta);
+    }
+
+    function scheduleAutoPoll() {
+        const ms = IOE.pacing?.getPollIntervalMs?.() || 1400;
+        nativeSetTimeout(async () => {
+            try { await stepOnce(false); } catch (e) {}
+            scheduleAutoPoll();
+        }, ms);
+    }
+    scheduleAutoPoll();
 
     IOE.auto = {
         stepOnce,
         fillAnswer,
+        fillAnswerHuman,
+        typeDomInputHuman,
         clickNextButton,
         extractGenericDomQuestion,
         getFreezeTicks: () => frozenTickCount

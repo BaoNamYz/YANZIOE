@@ -566,7 +566,6 @@
         const recordedAnswers = {};
         let filledCount = 0;
         let alreadyAllDone = false;
-        const rowDelayMs = IOE.featureConfigs?.questionMode === 'turbo' ? 75 : 150;
 
         async function solveVisibleRows() {
             let stepFilled = 0;
@@ -609,7 +608,8 @@
                     const cleanBtnTxt = stripOptPrefix(targetButton.text);
                     recordedAnswers[rNum] = chosenLetter ? `${chosenLetter} (${cleanBtnTxt || targetStr})` : (cleanBtnTxt || targetStr);
                     IOE.updateQuizSummary?.(totalBlanks, filledCount);
-                    await IOE.delay?.(rowDelayMs);
+                    if (IOE.pacing?.waitFillStep) await IOE.pacing.waitFillStep('row');
+                    else await IOE.delay?.(IOE.featureConfigs?.questionMode === 'turbo' ? 75 : 150);
                 } catch (e) {}
             }
             if (matchedCount >= Math.min(totalBlanks, validRows.length) && matchedCount > 0 && stepFilled === 0) {
@@ -904,7 +904,7 @@
         };
     }
 
-    function populateCocosEditBox(ebNode, ebComp, value) {
+    function populateCocosEditBox(ebNode, ebComp, value, emitEnd = true) {
         if (!ebComp) return false;
         const str = String(value ?? '');
         const cc = win.cc;
@@ -916,16 +916,66 @@
                 if (Array.isArray(ebComp.textChanged) && ebComp.textChanged.length > 0) {
                     cc.Component.EventHandler.emitEvents(ebComp.textChanged, str, ebComp);
                 }
-                if (Array.isArray(ebComp.editingDidEnded) && ebComp.editingDidEnded.length > 0) {
+                if (emitEnd && Array.isArray(ebComp.editingDidEnded) && ebComp.editingDidEnded.length > 0) {
                     cc.Component.EventHandler.emitEvents(ebComp.editingDidEnded, ebComp);
                 }
             }
             ebNode?.emit?.('text-changed', ebComp);
-            ebNode?.emit?.('editing-did-ended', ebComp);
+            if (emitEnd) ebNode?.emit?.('editing-did-ended', ebComp);
             return true;
         } catch (e) {
             return false;
         }
+    }
+
+    async function populateCocosEditBoxHuman(ebNode, ebComp, value, onStep = null) {
+        if (!ebComp) return false;
+        const str = String(value ?? '');
+        const charDelay = IOE.pacing?.getFillCharDelayMs?.() || 0;
+        if (charDelay <= 0 || str.length <= 1) {
+            const ok = populateCocosEditBox(ebNode, ebComp, str, true);
+            if (onStep) { try { onStep(str, ebComp); } catch (e) {} }
+            return ok;
+        }
+        try {
+            for (let i = 0; i < str.length; i++) {
+                const partial = str.slice(0, i + 1);
+                const isLast = (i === str.length - 1);
+                populateCocosEditBox(ebNode, ebComp, partial, isLast);
+                if (onStep) { try { onStep(partial, ebComp); } catch (e) {} }
+                if (!isLast) {
+                    const stepMs = IOE.pacing?.getFillCharDelayMs?.() || charDelay;
+                    const extra = /[\s.,!?'-]/.test(str[i]) ? Math.round(stepMs * 0.25) : 0;
+                    IOE.state.lastPacingHeartbeat = Date.now();
+                    await IOE.delay?.(stepMs + extra);
+                }
+            }
+            return true;
+        } catch (e) {
+            return populateCocosEditBox(ebNode, ebComp, str, true);
+        }
+    }
+
+    async function typeInputTxtHuman(textComp, finalTyped) {
+        if (!textComp || typeof textComp.inputTxt !== 'string') return false;
+        const str = String(finalTyped ?? '');
+        const charDelay = IOE.pacing?.getFillCharDelayMs?.() || 0;
+        if (charDelay <= 0 || str.length <= 1) {
+            textComp.inputTxt = str;
+            try { textComp.updateQuestContent?.(); } catch (e) {}
+            return true;
+        }
+        textComp.inputTxt = '';
+        for (let i = 0; i < str.length; i++) {
+            textComp.inputTxt = str.slice(0, i + 1);
+            try { textComp.updateQuestContent?.(); } catch (e) {}
+            if (i < str.length - 1) {
+                const stepMs = IOE.pacing?.getFillCharDelayMs?.() || charDelay;
+                IOE.state.lastPacingHeartbeat = Date.now();
+                await IOE.delay?.(stepMs);
+            }
+        }
+        return true;
     }
 
     /* ================= 3A. DIEN DOAN VAN / MULTI-EDITBOX SOLVER (HANH TINH TIM & DAO KHO BAU) ================= */
@@ -999,7 +1049,7 @@
 
             const qId = qModel?.questionId ?? null;
             const qKey = String(qId || `ddv:${qPrompt.slice(0, 84)}#${blankLengths.join(',')}|${audioUrl.slice(-28)}|${imageUrl.slice(-28)}`);
-            const cooldownMs = IOE.featureConfigs?.questionMode === 'turbo' ? 700 : 2200;
+            const cooldownMs = IOE.pacing?.getCooldownMs?.() ?? (IOE.featureConfigs?.questionMode === 'turbo' ? 700 : 2200);
             if (!forceRun && IOE.state.lastAnsweredQuestKey === qKey && (Date.now() - (IOE.state.lastAnsweredAt || 0)) < cooldownMs) {
                 return false;
             }
@@ -1048,7 +1098,8 @@
             }
 
             for (let i = 0; i < boxes.length; i++) {
-                populateCocosEditBox(boxes[i].node, boxes[i].eb, vals[i]);
+                await populateCocosEditBoxHuman(boxes[i].node, boxes[i].eb, vals[i]);
+                if (i < boxes.length - 1) await IOE.pacing?.waitFillStep?.('blank');
             }
             // Sync inputTxt for dao-kho-bau / AudioContent / ImageContent without calling updateQuestContent (which resets DienDoanVan!)
             if (textComp && typeof textComp.inputTxt === 'string') {
@@ -1057,7 +1108,8 @@
             IOE.state.lastEngine = 'Cocos2d (DienDoanVan)';
             IOE.toast(`✍️ Đã điền ${boxes.length} ô trống: ${vals.join(' | ')}`, 1500);
 
-            await IOE.delay?.(220);
+            if (IOE.pacing?.waitFillStep) await IOE.pacing.waitFillStep('submit');
+            else await IOE.delay?.(220);
             const submitBtnComp = textComp?.buttons?.find?.(b => b?.btnIdx === 6 && b.node && canTraverseNode(b.node));
             if (submitBtnComp?.node) {
                 await clickCocosNode(submitBtnComp.node);
@@ -1284,10 +1336,12 @@
                 if (slotNode.dataTextCross) continue;
                 if (typeof fsComp.onHandlerChooseTextCross === 'function') fsComp.onHandlerChooseTextCross({ target: wNode, currentTarget: wNode });
                 else await clickCocosNode(wNode);
-                await IOE.delay?.(pacingOn ? 220 : 80);
+                if (IOE.pacing?.waitFillStep) await IOE.pacing.waitFillStep('click');
+                else await IOE.delay?.(pacingOn ? 220 : 80);
                 if (typeof fsComp.onHandlerChooseAnswerCross === 'function') fsComp.onHandlerChooseAnswerCross({ target: slotNode, currentTarget: slotNode });
                 else await clickCocosNode(slotNode);
-                await IOE.delay?.(pacingOn ? 240 : 80);
+                if (IOE.pacing?.waitFillStep) await IOE.pacing.waitFillStep('pair');
+                else await IOE.delay?.(pacingOn ? 240 : 80);
             }
 
             if (pacingOn && IOE.pacing?.waitUntilMinElapsed) {
@@ -1486,14 +1540,14 @@
                 for (let i = 0; i < activeEbs.length; i++) {
                     const eb = activeEbs[i];
                     if (eb.index === undefined) eb.index = i;
-                    populateCocosEditBox(eb.node, eb, vals[i]);
-                    if (typeof ttComp.onEbChange === 'function') {
-                        ttComp.onEbChange(vals[i], eb);
-                    } else {
-                        ttComp.myAns[i] = vals[i];
-                    }
+                    await populateCocosEditBoxHuman(eb.node, eb, vals[i], (partial) => {
+                        if (typeof ttComp.onEbChange === 'function') ttComp.onEbChange(partial, eb);
+                        else ttComp.myAns[i] = partial;
+                    });
+                    if (i < activeEbs.length - 1) await IOE.pacing?.waitFillStep?.('blank');
                 }
-                await IOE.delay?.(180);
+                if (IOE.pacing?.waitFillStep) await IOE.pacing.waitFillStep('submit');
+                else await IOE.delay?.(180);
                 if (typeof ttComp.onClickAnswerFill === 'function') ttComp.onClickAnswerFill();
                 IOE.state.lastAnsweredQuestKey = qKey;
                 IOE.state.lastAnsweredAt = Date.now();
@@ -1530,7 +1584,8 @@
                 for (const blk of clickOrder) {
                     if (typeof ttComp.onClickSort === 'function') ttComp.onClickSort({ currentTarget: blk.node });
                     else await clickCocosNode(blk.node);
-                    await IOE.delay?.(pacingOn ? (240 + Math.floor(Math.random() * 180)) : 90);
+                    if (IOE.pacing?.waitFillStep) await IOE.pacing.waitFillStep('tile');
+                    else await IOE.delay?.(pacingOn ? (240 + Math.floor(Math.random() * 180)) : 90);
                 }
                 if (pacingOn) {
                     await IOE.pacing.waitQuestionReadTime(2600, !!audioUrl);
@@ -1538,7 +1593,8 @@
                         await IOE.pacing.waitUntilMinElapsed(IOE.pacing.getMinExamSeconds(totalQ), 'nộp bài Thi thử');
                     }
                 }
-                await IOE.delay?.(160);
+                if (IOE.pacing?.waitFillStep) await IOE.pacing.waitFillStep('submit');
+                else await IOE.delay?.(160);
                 if (typeof ttComp.onClickAnswerSort === 'function') ttComp.onClickAnswerSort();
                 IOE.state.lastAnsweredQuestKey = qKey;
                 IOE.state.lastAnsweredAt = Date.now();
@@ -1822,11 +1878,13 @@
                 const [n1, n2, label] = pairsToClick[idx];
                 if (rootGame?.isEndGame) break;
                 if (pacingOn) {
+                    const pairBase = Math.max(800, Math.round((IOE.pacing?.getSolveDelayMs?.(false, false) || 2600) * 0.85));
                     if (idx === 0) {
-                        await IOE.delay?.(1800 + Math.floor(Math.random() * 900));
+                        IOE.state.lastPacingHeartbeat = Date.now();
+                        await IOE.delay?.(Math.max(600, Math.round(pairBase * 0.7)));
                     } else {
                         IOE.state.lastPacingHeartbeat = Date.now();
-                        await IOE.delay?.(2400 + Math.floor(Math.random() * 1400));
+                        await IOE.delay?.(pairBase);
                     }
                     if (idx === pairsToClick.length - 1 && IOE.pacing?.waitUntilMinElapsed) {
                         await IOE.pacing.waitUntilMinElapsed(IOE.pacing.getMinExamSeconds(totalPairs), 'đọc bài Ghép Cặp');
@@ -1840,11 +1898,13 @@
                 if (typeof n1.opacity === 'number' && n1.opacity <= 8) continue;
                 if (typeof n2.opacity === 'number' && n2.opacity <= 8) continue;
                 await clickCocosNode(n1);
-                await IOE.delay?.(pacingOn ? (380 + Math.floor(Math.random() * 260)) : 160);
+                if (IOE.pacing?.waitFillStep) await IOE.pacing.waitFillStep('pair');
+                else await IOE.delay?.(pacingOn ? (380 + Math.floor(Math.random() * 260)) : 160);
                 await clickCocosNode(n2);
                 solvedPairs++;
                 IOE.toast(`🧩 Ghép cặp (${solvedPairs}/${pairsToClick.length}): ${label}`, 1200);
-                await IOE.delay?.(pacingOn ? 450 : 260);
+                if (IOE.pacing?.waitFillStep) await IOE.pacing.waitFillStep('click');
+                else await IOE.delay?.(pacingOn ? 450 : 260);
             }
             return solvedPairs > 0;
         } catch (e) {
@@ -2061,7 +2121,8 @@
             const pacingOn = IOE.pacing?.isHumanPacingActive?.();
             for (const block of clickOrder) {
                 await clickCocosNode(block.node);
-                await IOE.delay?.(pacingOn ? (340 + Math.floor(Math.random() * 220)) : 240);
+                if (IOE.pacing?.waitFillStep) await IOE.pacing.waitFillStep('tile');
+                else await IOE.delay?.(pacingOn ? (340 + Math.floor(Math.random() * 220)) : 240);
             }
             if (reorderComp?.listText?.length) {
                 const getUnplaced = () => reorderComp.listText.filter(t => canTraverseNode(t) && (typeof t.opacity !== 'number' || t.opacity > 10));
@@ -2608,7 +2669,7 @@
                 const qKey = String(qId || `${qPrompt.slice(0, 72)}#${qPrompt.slice(-48)}:${qPrompt.length}|${optStrings.join('/').slice(0, 64)}|${mediaSig}`);
 
                 // Anti-double-click cooldown during transition animation for the same question
-                const cooldownMs = IOE.featureConfigs?.questionMode === 'turbo' ? 700 : 2200;
+                const cooldownMs = IOE.pacing?.getCooldownMs?.() ?? (IOE.featureConfigs?.questionMode === 'turbo' ? 700 : 2200);
                 if (!forceRun && IOE.state.lastAnsweredQuestKey === qKey && (Date.now() - (IOE.state.lastAnsweredAt || 0)) < cooldownMs) {
                     return false;
                 }
@@ -2643,12 +2704,12 @@
                         const finalTyped = maxInput > 0
                             ? (IOE.question?.extractMissingLetters ? IOE.question.extractMissingLetters(qPrompt, ansStr, maxInput) : ansStr.slice(0, maxInput))
                             : ansStr;
-                        textComp.inputTxt = finalTyped;
-                        try { textComp.updateQuestContent?.(); } catch (e) {}
-                        IOE.toast(maxInput > 0 ? `✍️ Đã điền đáp án (${finalTyped.length}/${maxInput}): ${finalTyped}` : `✍️ Đã điền đáp án: ${finalTyped}`, 1400);
                         if (maxInput > 0 && finalTyped.length < maxInput) return false;
+                        await typeInputTxtHuman(textComp, finalTyped);
+                        IOE.toast(maxInput > 0 ? `✍️ Đã điền đáp án (${finalTyped.length}/${maxInput}): ${finalTyped}` : `✍️ Đã điền đáp án: ${finalTyped}`, 1400);
                         const submitBtnComp = textComp.buttons?.find?.(b => b.btnIdx === 6 && b.node && canTraverseNode(b.node));
-                        await IOE.delay?.(220);
+                        if (IOE.pacing?.waitFillStep) await IOE.pacing.waitFillStep('submit');
+                        else await IOE.delay?.(220);
                         if (submitBtnComp?.node) {
                             await clickCocosNode(submitBtnComp.node);
                             await IOE.delay?.(80);
@@ -2684,16 +2745,10 @@
                             const finalEbAns = maxInput > 0 && IOE.question?.extractMissingLetters
                                 ? IOE.question.extractMissingLetters(qPrompt, ansStr, maxInput)
                                 : ansStr;
-                            for (const eb of editBoxes) {
-                                eb.comp.string = finalEbAns;
-                                if (eb.comp._impl?._elem) setDomInputValue(eb.comp._impl._elem, finalEbAns);
-                                if (typeof eb.comp._updateStringLabel === 'function') eb.comp._updateStringLabel();
-                                if (cc?.Component?.EventHandler?.emitEvents) {
-                                    if (Array.isArray(eb.comp.textChanged)) cc.Component.EventHandler.emitEvents(eb.comp.textChanged, finalEbAns, eb.comp);
-                                    if (Array.isArray(eb.comp.editingDidEnded)) cc.Component.EventHandler.emitEvents(eb.comp.editingDidEnded, eb.comp);
-                                }
-                                eb.node.emit?.('text-changed', eb.comp);
-                                eb.node.emit?.('editing-did-ended', eb.comp);
+                            for (let eIdx = 0; eIdx < editBoxes.length; eIdx++) {
+                                const eb = editBoxes[eIdx];
+                                await populateCocosEditBoxHuman(eb.node, eb.comp, finalEbAns);
+                                if (eIdx < editBoxes.length - 1) await IOE.pacing?.waitFillStep?.('blank');
                             }
                             IOE.toast(`✍️ Đã điền EditBox: ${finalEbAns}`, 1400);
                             const submitNode = gamePlayComp?.btnSubmit?.node || gamePlayComp?.btnSubmit ||
@@ -2701,7 +2756,8 @@
                                 separateNextNode ||
                                 clickables.find(c => /(submit|answer|trả lời|nộp bài|xác nhận|ok|next)/i.test(c.text + ' ' + c.name))?.node;
                             if (submitNode) {
-                                await IOE.delay?.(250);
+                                if (IOE.pacing?.waitFillStep) await IOE.pacing.waitFillStep('submit');
+                                else await IOE.delay?.(250);
                                 await clickCocosNode(submitNode);
                             }
                             IOE.state.lastAnsweredQuestKey = qKey;
@@ -2833,6 +2889,8 @@
         clickCocosNode,
         typeCanvasString,
         typeIntoCanvas: typeCanvasString,
+        populateCocosEditBoxHuman,
+        typeInputTxtHuman,
         setDomInputValue
     };
 })(typeof window !== 'undefined' ? window : globalThis);

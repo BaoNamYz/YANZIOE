@@ -2213,8 +2213,102 @@
                     genericNotStored71 && r71_rc?.answer === 'two weeks' && r71_cloze?.['1'] === 'diverse' &&
                     ok71_1 === true && clicked71_1 === 'a' && ok71_2 === true && clicked71_2 === 'b');
 
+                // Test 72: Dual Speed Controls (solveDelayMs + fillDelayMs + 4 presets + UI sliders persist & scale monotonically)
+                const prevSolve72 = window.IOE.featureConfigs.solveDelayMs;
+                const prevFill72 = window.IOE.featureConfigs.fillDelayMs;
+                const prevPreset72 = window.IOE.featureConfigs.speedPreset;
+                const prevMode72 = window.IOE.featureConfigs.questionMode;
+                const prevPace72 = window.IOE.features.humanPacing;
+
+                const btnUltra72 = document.querySelector('.yanz-preset-btn[data-preset="ultra_safe"]');
+                const btnTurbo72 = document.querySelector('.yanz-preset-btn[data-preset="turbo"]');
+                const rngSolve72 = document.getElementById('yanz-rng-delay');
+                const rngFill72 = document.getElementById('yanz-rng-fill');
+                btnUltra72?.click();
+                const ultraSnap = {
+                    solve: window.IOE.featureConfigs.solveDelayMs,
+                    fill: window.IOE.featureConfigs.fillDelayMs,
+                    pacing: window.IOE.features.humanPacing,
+                    poll: window.IOE.pacing.getPollIntervalMs(),
+                    minSec: window.IOE.pacing.getMinExamSeconds(10)
+                };
+                btnTurbo72?.click();
+                const turboSnap = {
+                    solve: window.IOE.featureConfigs.solveDelayMs,
+                    fill: window.IOE.featureConfigs.fillDelayMs,
+                    pacing: window.IOE.features.humanPacing,
+                    poll: window.IOE.pacing.getPollIntervalMs(),
+                    mode: window.IOE.featureConfigs.questionMode
+                };
+                if (rngSolve72 && rngFill72) {
+                    rngSolve72.value = '4200';
+                    rngSolve72.dispatchEvent(new Event('input', { bubbles: true }));
+                    rngFill72.value = '140';
+                    rngFill72.dispatchEvent(new Event('input', { bubbles: true }));
+                }
+                const saved72 = JSON.parse(localStorage.getItem('YANZIOE_CONFIG_VIP_V1') || '{}');
+                const customOk72 = saved72?.configs?.solveDelayMs === 4200 && saved72?.configs?.fillDelayMs === 140 && saved72?.configs?.speedPreset === 'custom';
+                window.IOE.featureConfigs.solveDelayMs = prevSolve72;
+                window.IOE.featureConfigs.autoDelay = prevSolve72;
+                window.IOE.featureConfigs.fillDelayMs = prevFill72;
+                window.IOE.featureConfigs.speedPreset = prevPreset72;
+                window.IOE.featureConfigs.questionMode = prevMode72;
+                window.IOE.features.humanPacing = prevPace72;
+                log('72. Speed presets (ultra_safe/turbo) & dual sliders (solveDelayMs, fillDelayMs) sync UI, persist & scale pacing monotonically',
+                    !!btnUltra72 && !!btnTurbo72 && !!rngFill72 &&
+                    ultraSnap.solve === 5000 && ultraSnap.fill === 165 && ultraSnap.pacing === true && ultraSnap.minSec >= 60 &&
+                    turboSnap.solve === 300 && turboSnap.fill === 0 && turboSnap.pacing === false && turboSnap.mode === 'turbo' &&
+                    turboSnap.poll < ultraSnap.poll && customOk72);
+
+                // Test 73: Anti-scan humanized char-by-char typing in Cocos EditBox & textComp.inputTxt (vs instant when fillDelayMs=0)
+                const prevFill73 = window.IOE.featureConfigs.fillDelayMs;
+                const ebSteps73 = [];
+                let ebEnded73 = 0;
+                const eb73 = { string: '', textChanged: [], editingDidEnded: [] };
+                const ebNode73 = {
+                    emit(evName, comp) {
+                        if (evName === 'text-changed') ebSteps73.push(comp.string);
+                        if (evName === 'editing-did-ended') ebEnded73++;
+                    }
+                };
+                const txtSteps73 = [];
+                const tc73 = { inputTxt: '', updateQuestContent() { txtSteps73.push(this.inputTxt); } };
+                window.IOE.state._forceFillDelayForTest = true;
+                window.IOE.featureConfigs.fillDelayMs = 20;
+                await window.IOE.canvas.populateCocosEditBoxHuman(ebNode73, eb73, 'cat');
+                await window.IOE.canvas.typeInputTxtHuman(tc73, 'dog');
+                const instantSteps73 = [];
+                const ebInst73 = { string: '' };
+                const ebInstNode73 = { emit(ev, c) { if (ev === 'text-changed') instantSteps73.push(c.string); } };
+                window.IOE.featureConfigs.fillDelayMs = 0;
+                await window.IOE.canvas.populateCocosEditBoxHuman(ebInstNode73, ebInst73, 'fast');
+                delete window.IOE.state._forceFillDelayForTest;
+                window.IOE.featureConfigs.fillDelayMs = prevFill73;
+                log('73. Cocos anti-scan char-by-char typing emits progressive states ("c"->"ca"->"cat") & instant fill when fillDelayMs=0',
+                    ebSteps73.join('|') === 'c|ca|cat' && ebEnded73 === 1 &&
+                    txtSteps73.join('|') === 'd|do|dog' && instantSteps73.join('|') === 'fast');
+
+                // Test 74: Anti-scan humanized char-by-char typing in Web DOM inputs (fillAnswerHuman / typeDomInputHuman)
+                const prevFill74 = window.IOE.featureConfigs.fillDelayMs;
+                const domBox74 = document.createElement('div');
+                domBox74.innerHTML = '<input id="hum-inp-74" type="text" value="">';
+                document.body.appendChild(domBox74);
+                const inp74 = document.getElementById('hum-inp-74');
+                const domSteps74 = [];
+                let domKeys74 = 0;
+                inp74.addEventListener('input', () => domSteps74.push(inp74.value));
+                inp74.addEventListener('keydown', () => domKeys74++);
+                window.IOE.state._forceFillDelayForTest = true;
+                window.IOE.featureConfigs.fillDelayMs = 20;
+                const ok74 = await window.IOE.auto.fillAnswerHuman('sun', domBox74);
+                delete window.IOE.state._forceFillDelayForTest;
+                window.IOE.featureConfigs.fillDelayMs = prevFill74;
+                domBox74.remove();
+                log('74. Web DOM fillAnswerHuman types progressively ("s"->"su"->"sun") with real keydown/input events for anti-scan',
+                    ok74 === true && domSteps74.filter(Boolean).join('|') === 's|su|sun' && domKeys74 === 3);
+
                 // Final summary
-                const allPassed = failCount === 0 && passCount >= 73;
+                const allPassed = failCount === 0 && passCount >= 76;
                 document.title = allPassed ? 'YANZIOE_E2E_PASSED' : 'YANZIOE_E2E_FAILED';
                 log(`\n🎉 SUMMARY: ${passCount} PASSED, ${failCount} FAILS. STATUS: ${document.title}`, allPassed);
             } catch (err) {
