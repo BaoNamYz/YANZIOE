@@ -1,4 +1,4 @@
-/* YANZIOE VIP v1.3.4 */
+/* YANZIOE VIP v1.3.5 */
 (function() {
     const _w = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
     const _sym = Symbol.for('yanz.ioe.core');
@@ -96,7 +96,7 @@
         return btoa(bin);
     }
 
-    function buildWhisperFormData(multipartAudioBase64, whisperModel) {
+    function buildWhisperFormData(multipartAudioBase64, whisperModel, whisperPrompt = '') {
         const binStr = atob(multipartAudioBase64);
         const bytes = new Uint8Array(binStr.length);
         for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
@@ -104,6 +104,7 @@
         fd.append('file', new Blob([bytes], { type: 'audio/mpeg' }), 'question.mp3');
         fd.append('model', whisperModel || 'whisper-large-v3-turbo');
         fd.append('language', 'en');
+        if (whisperPrompt) fd.append('prompt', String(whisperPrompt).slice(0, 220));
         return fd;
     }
 
@@ -115,7 +116,7 @@
     }
 
     async function requestExternal(url, options = {}) {
-        const { method = 'GET', headers = {}, body = undefined, timeoutMs = 18000, responseType = 'text', multipartAudioBase64 = '', whisperModel = '' } = options;
+        const { method = 'GET', headers = {}, body = undefined, timeoutMs = 18000, responseType = 'text', multipartAudioBase64 = '', whisperModel = '', whisperPrompt = '' } = options;
 
         // Channel 1: Extension MV3 Background Bridge (zero CSP/CORS restrictions)
         if (document.documentElement?.dataset?.ioeBridge === '1') {
@@ -135,7 +136,7 @@
                 window.postMessage({
                     type: 'IOE_BRIDGE_FETCH_REQ',
                     id,
-                    payload: { url, method, headers, body, responseType, multipartAudioBase64, whisperModel }
+                    payload: { url, method, headers, body, responseType, multipartAudioBase64, whisperModel, whisperPrompt }
                 }, '*');
             });
             if (bridgeRes) {
@@ -153,7 +154,7 @@
                 let gmData = body;
                 let gmMethod = method;
                 if (multipartAudioBase64) {
-                    gmData = buildWhisperFormData(multipartAudioBase64, whisperModel);
+                    gmData = buildWhisperFormData(multipartAudioBase64, whisperModel, whisperPrompt);
                     gmMethod = 'POST';
                     delete cleanHeaders['Content-Type'];
                 }
@@ -195,7 +196,7 @@
             let fetchBody = body;
             let fetchMethod = method;
             if (multipartAudioBase64) {
-                fetchBody = buildWhisperFormData(multipartAudioBase64, whisperModel);
+                fetchBody = buildWhisperFormData(multipartAudioBase64, whisperModel, whisperPrompt);
                 fetchMethod = 'POST';
                 delete cleanHeaders['Content-Type'];
             }
@@ -278,7 +279,7 @@
 
     let _devHarnessLicensed = false;
     const ioeState = {
-        version: '1.3.4',
+        version: '1.3.5',
         events,
         toast,
         delay,
@@ -1125,6 +1126,32 @@
         return !!IOE.license?.verifySeal?.('93e7d590b85d867a');
     }
 
+    const HTML_ENTITIES = {
+        nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '"', apos: "'",
+        rsquo: "'", lsquo: "'", ldquo: '"', rdquo: '"', ndash: '-', mdash: '-', hellip: '...'
+    };
+
+    function decodeHtmlEntities(raw) {
+        if (!raw || typeof raw !== 'string') return '';
+        return raw
+            .replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, code) => {
+                const lc = code.toLowerCase();
+                if (HTML_ENTITIES[lc] !== undefined) return HTML_ENTITIES[lc];
+                if (lc.startsWith('#x')) {
+                    const n = parseInt(lc.slice(2), 16);
+                    return Number.isFinite(n) && n > 0 && n < 0x110000 ? String.fromCodePoint(n) : m;
+                }
+                if (lc.startsWith('#')) {
+                    const n = parseInt(lc.slice(1), 10);
+                    return Number.isFinite(n) && n > 0 && n < 0x110000 ? String.fromCodePoint(n) : m;
+                }
+                return m;
+            })
+            .replace(/\u00A0/g, ' ')
+            .replace(/[\u2018\u2019`]/g, "'")
+            .replace(/[\u201C\u201D]/g, '"');
+    }
+
     function preserveEmphasisText(raw) {
         if (!raw || typeof raw !== 'string') return '';
         const DEFAULT_WRAPPER_COLORS = /^(#?004885|#?ffffff|#?fff|#?000000|#?000|#?333333|#?333|#?222222|#?111111|white|black)$/i;
@@ -1144,62 +1171,75 @@
             }
             return cleanInner;
         });
-        return out
-            .replace(/<[^>]+>/g, ' ')
+        return decodeHtmlEntities(out.replace(/<[^>]+>/g, ' '))
             .replace(/\s+/g, ' ')
             .trim();
     }
 
     function annotateBlanksWithLengths(qText, blankLengths = []) {
-        const text = String(qText || '');
+        const text = decodeHtmlEntities(String(qText || ''));
         if (!text.includes('_')) return text;
+        const hasExplicitArr = Array.isArray(blankLengths) && blankLengths.length > 0;
         let idx = 0;
         return text.replace(/_+/g, (run) => {
-            const len = (Array.isArray(blankLengths) && blankLengths[idx] > 0) ? Number(blankLengths[idx]) : run.length;
+            const explicitLen = hasExplicitArr && idx < blankLengths.length ? Number(blankLengths[idx] || 0) : null;
             idx++;
+            if (explicitLen !== null) {
+                if (explicitLen > 0 && explicitLen < 18) {
+                    return `${run}(${explicitLen} ${explicitLen === 1 ? 'char' : 'chars'})`;
+                }
+                return `${run}(blank ${idx}, any word length)`;
+            }
+            const len = run.length;
             return `${run}(${len} ${len === 1 ? 'char' : 'chars'})`;
         });
     }
 
     function extractMissingLetters(questionText, answerStr, maxInput = 0, fullWordHint = '') {
-        const rawAns = String(answerStr || '').trim();
+        const rawAns = decodeHtmlEntities(String(answerStr || '')).trim();
         const maxN = Number(maxInput || 0);
         if (!rawAns || maxN <= 0) return rawAns;
 
-        const qClean = String(questionText || '').replace(/<[^>]+>/g, ' ');
+        const qClean = decodeHtmlEntities(String(questionText || '').replace(/<[^>]+>/g, ' '));
         const candidates = [];
-        if (fullWordHint && String(fullWordHint).trim()) candidates.push(String(fullWordHint).trim());
+        if (fullWordHint && String(fullWordHint).trim()) candidates.push(decodeHtmlEntities(String(fullWordHint)).trim());
         candidates.push(rawAns);
 
-        // Locate partial word masks whose underscore count matches maxInput (e.g. "sc__ol", "t_m_rrow", "b _ a u t _ f _ l", "a____")
+        // Locate partial word masks whose underscore count matches maxInput
+        // Supports "sc__ol", "t_m_rrow", "b _ a u t _ f _ l", "sc _ _ ol", "e-m__l", "o'cl__k"
         const masks = [];
-        const spacedRx = /\b([a-zA-Z_](?:\s+[a-zA-Z_]){2,})\b/g;
-        let sm;
-        while ((sm = spacedRx.exec(qClean)) !== null) {
-            const compact = sm[1].replace(/\s+/g, '');
+        const addMask = (rawToken) => {
+            if (!rawToken || !rawToken.includes('_')) return;
+            const compact = rawToken.replace(/\s+/g, '');
             const uCount = (compact.match(/_/g) || []).length;
-            if (uCount === maxN && /[a-zA-Z]/.test(compact)) masks.push(compact);
-        }
-        const compactRx = /\b([a-zA-Z']*_[a-zA-Z'_]*)\b/g;
+            if (uCount === maxN && /[a-zA-Z]/.test(compact) && compact.length <= 24 && !masks.includes(compact)) {
+                masks.push(compact);
+            }
+        };
+        const singleCharSpacedRx = /\b([a-zA-Z_](?:\s+[a-zA-Z_]){2,})\b/g;
+        let sm;
+        while ((sm = singleCharSpacedRx.exec(qClean)) !== null) addMask(sm[1]);
+
+        const hybridSpacedRx = /(?:^|[\s([{"'])([a-zA-Z'-]{1,6}\s+(?:_\s*)+(?:[a-zA-Z'-]{1,6})?|(?:_\s+)+[a-zA-Z'-]{1,6})(?=$|[\s.,!?;:)\]}"'])/g;
+        let hm;
+        while ((hm = hybridSpacedRx.exec(qClean)) !== null) addMask(hm[1]);
+
+        const compactRx = /(?:^|[\s([{"'])([a-zA-Z'-]*_[a-zA-Z'_-]*)(?=$|[\s.,!?;:)\]}"'])/g;
         let cm;
-        while ((cm = compactRx.exec(qClean)) !== null) {
-            const tok = cm[1];
-            const uCount = (tok.match(/_/g) || []).length;
-            if (uCount === maxN && /[a-zA-Z]/.test(tok)) masks.push(tok);
-        }
+        while ((cm = compactRx.exec(qClean)) !== null) addMask(cm[1]);
 
         // Try aligning full word candidates against each partial mask to extract exact missing letters
         for (const mask of masks) {
             const parts = mask.split(/(_+)/);
             const rxStr = '^' + parts.map(p => {
                 if (!p) return '';
-                if (/^_+$/.test(p)) return `([a-zA-Z']{${p.length}})`;
+                if (/^_+$/.test(p)) return `([a-zA-Z'-]{${p.length}})`;
                 return p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
             }).join('') + '$';
             const rx = new RegExp(rxStr, 'i');
             for (const cand of candidates) {
-                const wordsInCand = cand.split(/\s+/).map(w => w.replace(/[^a-zA-Z']/g, '')).filter(Boolean);
-                const toCheck = [cand.replace(/[^a-zA-Z']/g, ''), ...wordsInCand];
+                const wordsInCand = cand.split(/\s+/).map(w => w.replace(/[^a-zA-Z'-]/g, '')).filter(Boolean);
+                const toCheck = [cand.replace(/[^a-zA-Z'-]/g, ''), ...wordsInCand];
                 for (const w of toCheck) {
                     if (w.length !== mask.length) continue;
                     const m = rx.exec(w);
@@ -1211,19 +1251,21 @@
             }
         }
 
-        // Exact length check (prefer raw trimmed first so phrases with spaces match, then stripped letters)
+        // Exact length check (NEVER blindly slice a wrong-length word into truncated garbage!)
         if (rawAns.length === maxN) return rawAns;
+        const keepHyphen = rawAns.replace(/[^a-zA-Z0-9'-]/g, '');
+        if (keepHyphen.length === maxN) return keepHyphen;
         const lettersOnly = rawAns.replace(/[^a-zA-Z0-9']/g, '');
         if (lettersOnly.length === maxN) return lettersOnly;
-        return rawAns.slice(0, maxN);
+        return rawAns;
     }
 
     function alignMultiBlanks(questionText, rawBlanks, blankLengths, fullWords = []) {
         const lens = Array.isArray(blankLengths) ? blankLengths.map(n => Number(n || 0)) : [];
         if (lens.length === 0) return [];
-        const qClean = String(questionText || '').replace(/<[^>]+>/g, ' ');
+        const qClean = decodeHtmlEntities(String(questionText || '').replace(/<[^>]+>/g, ' '));
         const tokens = [];
-        const tokRx = /[a-zA-Z']*_[a-zA-Z'_]*/g;
+        const tokRx = /[a-zA-Z'-]*_[a-zA-Z'_-]*/g;
         let tm;
         while ((tm = tokRx.exec(qClean)) !== null) {
             const runs = tm[0].match(/_+/g) || [];
@@ -1248,9 +1290,9 @@
 
         const out = [];
         for (let i = 0; i < lens.length; i++) {
-            const need = lens[i];
-            const cand = String(rawBlanks[i] ?? '').trim();
-            const fw = String(fullWords[i] ?? '').trim();
+            const need = (lens[i] > 0 && lens[i] < 18) ? lens[i] : 0;
+            const cand = decodeHtmlEntities(String(rawBlanks[i] ?? '')).trim();
+            const fw = decodeHtmlEntities(String(fullWords[i] ?? '')).trim();
             let val = cand;
             if (need > 0) {
                 const info = blankTokenInfo[i];
@@ -1327,13 +1369,14 @@
     }
 
     function stripOptionPrefix(s, allowBareA = false) {
-        let out = String(s || '').replace(/^[A-D]\s*[.:)\]]\s*/, '');
+        let out = decodeHtmlEntities(String(s || '')).replace(/^[A-D]\s*[.:)\]]\s*/, '');
         if (allowBareA) out = out.replace(/^[A-D]\s+/, '');
         return out.trim();
     }
 
-    function cleanOptionList(options = []) {
+    function cleanOptionList(options = [], preserveRaw = false) {
         if (!Array.isArray(options)) return [];
+        if (preserveRaw) return options.map(o => decodeHtmlEntities(String(o || '')).trim()).filter(Boolean);
         const hasPairedBareLabels = options.length >= 2 &&
             options.some(o => /^A\s+\S/.test(String(o || '').trim())) &&
             options.some(o => /^B\s+\S/.test(String(o || '').trim()));
@@ -1431,8 +1474,255 @@
         'yellow', 'yesterday', 'young', 'zebra'
     ];
 
+    /* ================= 3B. DETERMINISTIC MOET/IOE PHONOLOGY ORACLE (-ed, -s/-es, CORE IPA) ================= */
+    const ED_ID_ADJECTIVES = new Set([
+        'naked', 'wicked', 'aged', 'learned', 'beloved', 'crooked', 'ragged', 'sacred',
+        'rugged', 'blessed', 'dogged', 'wretched', 'legged', 'one-legged', 'two-legged',
+        'four-legged', 'hatred', 'jagged', 'cursed', 'crabbed'
+    ]);
+    const ED_VOICED_SE_VERBS = new Set([
+        'used', 'closed', 'raised', 'pleased', 'surprised', 'caused', 'paused', 'amused',
+        'confused', 'refused', 'excused', 'accused', 'advised', 'realized', 'realised',
+        'organized', 'organised', 'recognized', 'recognised', 'exercised', 'praised',
+        'supposed', 'exposed', 'composed', 'proposed', 'opposed', 'bruised', 'cruised',
+        'abused', 'infused', 'diffused', 'fused', 'mused', 'phased', 'phrased', 'teased',
+        'eased', 'appeased', 'housed', 'aroused', 'browsed', 'drowsed', 'roused', 'disguised',
+        'revised', 'devised', 'supervised', 'improvised', 'compromised', 'televised',
+        'advertised', 'criticized', 'criticised', 'apologized', 'apologised', 'memorized',
+        'memorised', 'summarized', 'summarised', 'emphasized', 'emphasised', 'specialized',
+        'specialised', 'symbolized', 'symbolised', 'characterized', 'modernized', 'finalized',
+        'visualized', 'localized', 'minimized', 'maximized', 'utilized', 'civilized',
+        'colonized', 'harmonized', 'authorized', 'categorized', 'prioritized', 'subsidized',
+        'poised', 'noised', 'cleansed', 'paused', 'disposed', 'imposed', 'enclosed', 'disclosed',
+        'foreclosed', 'deposed', 'reposed', 'transposed', 'reused', 'misused', 'overused'
+    ]);
+    const ED_VOICELESS_GH = new Set(['laughed', 'coughed', 'roughed', 'toughed', 'soughed']);
+
+    function classifyEdPronunciation(rawWord) {
+        const w = String(rawWord || '').replace(/\[([^\]]+)\]/g, '$1').toLowerCase().replace(/[^a-z-]/g, '').trim();
+        if (!w || !w.endsWith('ed') || w.length < 4) return null;
+        if (ED_ID_ADJECTIVES.has(w)) return '/ɪd/';
+        const stem = w.slice(0, -2);
+        if (/(?:t|d)$/.test(stem)) return '/ɪd/';
+        if (ED_VOICED_SE_VERBS.has(w)) return '/d/';
+        if (ED_VOICELESS_GH.has(w)) return '/t/';
+        if (/(?:p|k|f|s|sh|ch|x|ph|c)$/.test(stem)) return '/t/';
+        // Silent-e stems like hoped, liked, danced, washed, watched, kissed, boxed, sniffed, stuffed
+        if (w.endsWith('ced') || w.endsWith('sed')) {
+            if (/(?:ssed|nced|rced|lced|ced|ased|esed|ised|osed|used|nsed|rsed|lsed|psed|tsed|ksed|msed)$/.test(w)) {
+                if (w.endsWith('ced') || w.endsWith('ssed') || /(?:ased|ased|nsed|rsed|lsed|psed|tsed|ksed|msed)$/.test(w)) return '/t/';
+                // Ambiguous V+sed (e.g. based=/t/ vs raised=/d/) — check common voiceless V+sed list
+                if (/^(based|chased|erased|cased|laced|paced|raced|faced|placed|replaced|traced|graced|braced|spaced|embraced|cased|leased|released|ceased|deceased|increased|decreased|greased|creased|promi?sed|practised|practiced|missed|kissed|passed|crossed|dressed|pressed|guessed|stressed|expressed|impressed|discussed|focused|noticed|priced|sliced|diced|spiced|iced|voiced|rejoiced|balanced|danced|glanced|advanced|enhanced|financed|romanced|forced|divorced|sourced|enforced|pierced|sensed|tensed|condensed|dispensed|rinsed|lapsed|collapsed|eclipsed|nursed|pursed|cursed|reversed|immersed|rehearsed|dispersed|versed|pulsed|repulsed|expulsed|convulsed|compulsed)$/.test(w)) {
+                    return '/t/';
+                }
+                return null; // defer genuinely ambiguous V+sed word to AI
+            }
+        }
+        return '/d/';
+    }
+
+    const ES_AMBIGUOUS = new Set(['baths', 'paths', 'mouths', 'clothes', 'truths', 'youths', 'wreaths', 'oaths', 'sheaths', 'houses', 'blouses']);
+    const ES_VOICELESS_GH_CH = new Set(['laughs', 'coughs', 'troughs', 'stomachs', 'monarchs', 'epochs', 'aches', 'headaches', 'toothaches', 'backaches', 'earaches', 'stomachaches', 'patriarchs', 'matriarchs', 'hierarchs', 'conchs']);
+
+    function classifyEsPronunciation(rawWord) {
+        const w = String(rawWord || '').replace(/\[([^\]]+)\]/g, '$1').toLowerCase().replace(/[^a-z-]/g, '').trim();
+        if (!w || !w.endsWith('s') || w.length < 3 || ES_AMBIGUOUS.has(w)) return null;
+        if (ES_VOICELESS_GH_CH.has(w)) return '/s/';
+        if (/(?:ses|xes|zes|ches|shes|ges|ces)$/.test(w)) return '/ɪz/';
+        const stem = w.slice(0, -1);
+        if (/(?:p|pe|t|te|k|ke|f|fe|ph|phe)$/.test(stem)) return '/s/';
+        if (/(?:ths)$/.test(w) && /^(months|deaths|births|earths|myths|widths|lengths|strengths|depths|healths|wealths|fourths|fifths|sixths|sevenths|eighths|ninths|tenths|breaths|cloths|moths|sloths|broths|froths|growths|booths|tooths)$/.test(w)) {
+            return '/s/';
+        }
+        if (w.endsWith('ths')) return null;
+        return '/z/';
+    }
+
+    // Verified MOET/IOE IPA reference for top pronunciation traps (grapheme -> { word: phoneme })
+    const IOE_IPA_TABLE = {
+        ch: {
+            chair: '/tʃ/', cheap: '/tʃ/', check: '/tʃ/', cheese: '/tʃ/', chicken: '/tʃ/', child: '/tʃ/', children: '/tʃ/',
+            china: '/tʃ/', chocolate: '/tʃ/', choice: '/tʃ/', choose: '/tʃ/', church: '/tʃ/', coach: '/tʃ/', each: '/tʃ/',
+            kitchen: '/tʃ/', lunch: '/tʃ/', match: '/tʃ/', much: '/tʃ/', peach: '/tʃ/', picture: '/tʃ/', reach: '/tʃ/',
+            rich: '/tʃ/', sandwich: '/tʃ/', search: '/tʃ/', speech: '/tʃ/', teach: '/tʃ/', teacher: '/tʃ/', touch: '/tʃ/',
+            watch: '/tʃ/', which: '/tʃ/', bench: '/tʃ/', beach: '/tʃ/', branch: '/tʃ/', catch: '/tʃ/', change: '/tʃ/',
+            channel: '/tʃ/', chapter: '/tʃ/', chat: '/tʃ/', cherry: '/tʃ/', chess: '/tʃ/', chest: '/tʃ/', chief: '/tʃ/',
+            chimney: '/tʃ/', chip: '/tʃ/', chore: '/tʃ/', exchange: '/tʃ/', march: '/tʃ/', punch: '/tʃ/', research: '/tʃ/',
+            ache: '/k/', anchor: '/k/', architect: '/k/', architecture: '/k/', archive: '/k/', chaos: '/k/', character: '/k/',
+            chemical: '/k/', chemist: '/k/', chemistry: '/k/', choir: '/k/', chorus: '/k/', christ: '/k/', christian: '/k/',
+            christmas: '/k/', chrome: '/k/', chronic: '/k/', echo: '/k/', epoch: '/k/', headache: '/k/', mechanic: '/k/',
+            mechanical: '/k/', monarch: '/k/', orchestra: '/k/', psychology: '/k/', schedule: '/k/', scheme: '/k/', scholar: '/k/',
+            scholarship: '/k/', school: '/k/', stomach: '/k/', stomachache: '/k/', technical: '/k/', technique: '/k/', technology: '/k/',
+            toothache: '/k/', backache: '/k/', earache: '/k/',
+            brochure: '/ʃ/', champagne: '/ʃ/', chef: '/ʃ/', chute: '/ʃ/', cliche: '/ʃ/', machine: '/ʃ/', machinery: '/ʃ/',
+            mustache: '/ʃ/', moustache: '/ʃ/', parachute: '/ʃ/', chalet: '/ʃ/', chauffeur: '/ʃ/', chandelier: '/ʃ/',
+            sandwich2: '/tʃ/'
+        },
+        ea: {
+            bread: '/e/', breakfast: '/e/', breath: '/e/', dead: '/e/', deaf: '/e/', death: '/e/', dread: '/e/', feather: '/e/',
+            head: '/e/', headache: '/e/', health: '/e/', healthy: '/e/', heaven: '/e/', heavy: '/e/', instead: '/e/', jealous: '/e/',
+            leather: '/e/', measure: '/e/', meant: '/e/', peasant: '/e/', pheasant: '/e/', pleasant: '/e/', pleasure: '/e/',
+            ready: '/e/', spread: '/e/', steady: '/e/', sweat: '/e/', sweater: '/e/', thread: '/e/', threat: '/e/', threaten: '/e/',
+            tread: '/e/', treasure: '/e/', wealth: '/e/', wealthy: '/e/', weapon: '/e/', weather: '/e/', zealous: '/e/',
+            beach: '/iː/', bean: '/iː/', beast: '/iː/', beat: '/iː/', cheap: '/iː/', cheat: '/iː/', clean: '/iː/', cream: '/iː/',
+            deal: '/iː/', dream: '/iː/', each: '/iː/', eager: '/iː/', eagle: '/iː/', east: '/iː/', eastern: '/iː/', easy: '/iː/',
+            eat: '/iː/', feast: '/iː/', feature: '/iː/', flea: '/iː/', freak: '/iː/', heal: '/iː/', heap: '/iː/', heat: '/iː/',
+            jeans: '/iː/', lead: '/iː/', leaf: '/iː/', league: '/iː/', leak: '/iː/', lean: '/iː/', leap: '/iː/', leave: '/iː/',
+            meal: '/iː/', mean: '/iː/', meaning: '/iː/', meat: '/iː/', neat: '/iː/', pea: '/iː/', peace: '/iː/', peaceful: '/iː/',
+            peach: '/iː/', peak: '/iː/', peanut: '/iː/', please: '/iː/', pleased: '/iː/', preach: '/iː/', reach: '/iː/',
+            read: '/iː/', reader: '/iː/', reading: '/iː/', reason: '/iː/', repeat: '/iː/', reveal: '/iː/', scream: '/iː/',
+            sea: '/iː/', seafood: '/iː/', seal: '/iː/', seam: '/iː/', search: '/ɜː/', season: '/iː/', seat: '/iː/', speak: '/iː/',
+            speaker: '/iː/', steam: '/iː/', steal: '/iː/', stream: '/iː/', tea: '/iː/', teach: '/iː/', teacher: '/iː/',
+            team: '/iː/', treat: '/iː/', treatment: '/iː/', weak: '/iː/', wheat: '/iː/',
+            break: '/eɪ/', great: '/eɪ/', steak: '/eɪ/',
+            bear: '/eə/', pear: '/eə/', swear: '/eə/', wear: '/eə/',
+            clear: '/ɪə/', dear: '/ɪə/', ear: '/ɪə/', fear: '/ɪə/', gear: '/ɪə/', hear: '/ɪə/', near: '/ɪə/', nearly: '/ɪə/', year: '/ɪə/',
+            early: '/ɜː/', earn: '/ɜː/', earth: '/ɜː/', heard: '/ɜː/', learn: '/ɜː/', pearl: '/ɜː/', rehearse: '/ɜː/', research: '/ɜː/',
+            heart: '/ɑː/', hearth: '/ɑː/',
+            idea: '/ɪə/', real: '/ɪə/', really: '/ɪə/', theater: '/ɪə/', theatre: '/ɪə/'
+        },
+        oo: {
+            blood: '/ʌ/', flood: '/ʌ/',
+            door: '/ɔː/', floor: '/ɔː/', indoors: '/ɔː/', outdoors: '/ɔː/',
+            book: '/ʊ/', brook: '/ʊ/', childhood: '/ʊ/', cook: '/ʊ/', cooker: '/ʊ/', cookie: '/ʊ/', foot: '/ʊ/', football: '/ʊ/',
+            good: '/ʊ/', goodbye: '/ʊ/', hood: '/ʊ/', hook: '/ʊ/', look: '/ʊ/', neighborhood: '/ʊ/', neighbourhood: '/ʊ/',
+            shook: '/ʊ/', stood: '/ʊ/', took: '/ʊ/', understood: '/ʊ/', wood: '/ʊ/', wooden: '/ʊ/', wool: '/ʊ/',
+            afternoon: '/uː/', balloon: '/uː/', bamboo: '/uː/', bedroom: '/uː/', bloom: '/uː/', boom: '/uː/', boot: '/uː/',
+            broom: '/uː/', cartoon: '/uː/', choose: '/uː/', classroom: '/uː/', cool: '/uː/', doom: '/uː/', food: '/uː/',
+            fool: '/uː/', fooling: '/uː/', gloom: '/uː/', goose: '/uː/', groom: '/uː/', igloo: '/uː/', kangaroo: '/uː/',
+            loop: '/uː/', loose: '/uː/', mood: '/uː/', moon: '/uː/', mushroom: '/uː/', noodle: '/uː/', noodles: '/uː/',
+            noon: '/uː/', pool: '/uː/', proof: '/uː/', roof: '/uː/', room: '/uː/', root: '/uː/', school: '/uː/', scoop: '/uː/',
+            scooter: '/uː/', shampoo: '/uː/', shoot: '/uː/', smooth: '/uː/', soon: '/uː/', spoon: '/uː/', stool: '/uː/',
+            too: '/uː/', tool: '/uː/', tooth: '/uː/', toothache: '/uː/', toothbrush: '/uː/', troop: '/uː/', typhoon: '/uː/', zoo: '/uː/'
+        },
+        h: {
+            heir: 'silent', honest: 'silent', honesty: 'silent', honor: 'silent', honour: 'silent', honorable: 'silent',
+            honourable: 'silent', hour: 'silent', hourly: 'silent', exhaust: 'silent', exhausted: 'silent', exhausting: 'silent',
+            exhibition: 'silent', exhibit: 'silent', vehicle: 'silent', ghost: 'silent', rhythm: 'silent', rhyme: 'silent',
+            what: 'silent', when: 'silent', where: 'silent', which: 'silent', while: 'silent', white: 'silent', why: 'silent',
+            whale: 'silent', wheel: 'silent', whisper: 'silent', whistle: 'silent',
+            habit: '/h/', hair: '/h/', half: '/h/', hall: '/h/', hand: '/h/', happen: '/h/', happy: '/h/', hard: '/h/',
+            hat: '/h/', hate: '/h/', have: '/h/', head: '/h/', health: '/h/', hear: '/h/', heart: '/h/', heat: '/h/',
+            heavy: '/h/', height: '/h/', hello: '/h/', help: '/h/', here: '/h/', hero: '/h/', hide: '/h/', high: '/h/',
+            hill: '/h/', history: '/h/', hobby: '/h/', hold: '/h/', hole: '/h/', holiday: '/h/', home: '/h/', homework: '/h/',
+            honey: '/h/', hope: '/h/', horse: '/h/', hospital: '/h/', hot: '/h/', hotel: '/h/', house: '/h/', how: '/h/',
+            however: '/h/', huge: '/h/', human: '/h/', humid: '/h/', humor: '/h/', humour: '/h/', hundred: '/h/', hungry: '/h/',
+            hunt: '/h/', hurry: '/h/', hurt: '/h/', husband: '/h/', who: '/h/', whom: '/h/', whose: '/h/', whole: '/h/'
+        },
+        th: {
+            that: '/ð/', the: '/ð/', their: '/ð/', them: '/ð/', themselves: '/ð/', then: '/ð/', there: '/ð/', therefore: '/ð/',
+            these: '/ð/', they: '/ð/', this: '/ð/', those: '/ð/', though: '/ð/', although: '/ð/', thus: '/ð/',
+            brother: '/ð/', father: '/ð/', feather: '/ð/', further: '/ð/', gather: '/ð/', leather: '/ð/', mother: '/ð/',
+            neither: '/ð/', other: '/ð/', another: '/ð/', rather: '/ð/', together: '/ð/', weather: '/ð/', whether: '/ð/',
+            bother: '/ð/', breathe: '/ð/', bathe: '/ð/', clothe: '/ð/', clothes: '/ð/', northern: '/ð/', southern: '/ð/',
+            smooth: '/ð/', rhythm: '/ð/', worthy: '/ð/', with: '/ð/', without: '/ð/', within: '/ð/',
+            thank: '/θ/', thanks: '/θ/', theater: '/θ/', theatre: '/θ/', theft: '/θ/', theme: '/θ/', theory: '/θ/', therapy: '/θ/',
+            thick: '/θ/', thief: '/θ/', thin: '/θ/', thing: '/θ/', think: '/θ/', third: '/θ/', thirst: '/θ/', thirsty: '/θ/',
+            thirteen: '/θ/', thirty: '/θ/', thorn: '/θ/', thorough: '/θ/', thought: '/θ/', thousand: '/θ/', thread: '/θ/',
+            threat: '/θ/', three: '/θ/', thrill: '/θ/', throat: '/θ/', throne: '/θ/', through: '/θ/', throughout: '/θ/',
+            throw: '/θ/', thumb: '/θ/', thunder: '/θ/', thursday: '/θ/',
+            anything: '/θ/', author: '/θ/', bath: '/θ/', bathroom: '/θ/', birth: '/θ/', birthday: '/θ/', both: '/θ/', breath: '/θ/',
+            cloth: '/θ/', death: '/θ/', earth: '/θ/', everything: '/θ/', faith: '/θ/', fifth: '/θ/', fourth: '/θ/', growth: '/θ/',
+            health: '/θ/', healthy: '/θ/', marathon: '/θ/', math: '/θ/', maths: '/θ/', method: '/θ/', month: '/θ/', mouth: '/θ/',
+            myth: '/θ/', north: '/θ/', nothing: '/θ/', path: '/θ/', something: '/θ/', south: '/θ/', strength: '/θ/', teeth: '/θ/',
+            tooth: '/θ/', truth: '/θ/', wealth: '/θ/', width: '/θ/', worth: '/θ/', youth: '/θ/'
+        }
+    };
+
+    function extractUnderlinedGrapheme(displayOpt) {
+        const m = /\[([a-zA-Z]{1,4})\]/.exec(String(displayOpt || ''));
+        return m ? m[1].toLowerCase() : '';
+    }
+
+    function solveDeterministicPronunciation(qText, options = [], displayOptions = []) {
+        if (!Array.isArray(options) || options.length < 3 || options.length > 5) return null;
+        const cleanOpts = cleanOptionList(options);
+        const dispOpts = (Array.isArray(displayOptions) && displayOptions.length === options.length)
+            ? cleanOptionList(displayOptions)
+            : cleanOpts;
+        const combined = `${qText} ${dispOpts.join(' ')}`;
+        const hasBracket = dispOpts.some(o => /\[[a-zA-Z]{1,4}\]/.test(o));
+        const isPronQ = hasBracket || /(pronounced differently|different sound|underlined part.*pronounc|phát âm khác)/i.test(qText);
+        if (!isPronQ) return null;
+
+        const graphemes = dispOpts.map(extractUnderlinedGrapheme);
+        const plainWords = cleanOpts.map(o => o.replace(/\[([^\]]+)\]/g, '$1').trim());
+        // Require single-word options for deterministic phonology
+        if (!plainWords.every(w => /^[a-zA-Z-]+$/.test(w))) return null;
+
+        const findUniqueOdd = (phones, label) => {
+            if (phones.some(p => !p)) return null;
+            const counts = new Map();
+            phones.forEach(p => counts.set(p, (counts.get(p) || 0) + 1));
+            if (counts.size !== 2) return null;
+            let oddPhone = null;
+            for (const [ph, cnt] of counts.entries()) {
+                if (cnt === 1) oddPhone = ph;
+            }
+            if (!oddPhone) return null;
+            const oddIdx = phones.indexOf(oddPhone);
+            if (oddIdx < 0) return null;
+            return {
+                answer: cleanOpts[oddIdx],
+                index: oddIdx,
+                tier: `Tier 1 (${label} 0ms)`,
+                reason: plainWords.map((w, i) => `${String.fromCharCode(65 + i)}. ${w} (${phones[i]})`).join(', ')
+            };
+        };
+
+        // 1. Deterministic -ed suffix
+        const isEdQ = plainWords.every(w => w.toLowerCase().endsWith('ed')) &&
+            (!hasBracket || graphemes.every(g => g === 'ed' || g === 'd'));
+        if (isEdQ) {
+            const res = findUniqueOdd(plainWords.map(classifyEdPronunciation), 'Deterministic -ed IPA');
+            if (res) return res;
+        }
+
+        // 2. Deterministic -s/-es suffix
+        const isEsQ = plainWords.every(w => w.toLowerCase().endsWith('s')) &&
+            ((hasBracket && graphemes.every(g => g === 's' || g === 'es')) || (!hasBracket && /final\s+-?s|ending\s+-?s/i.test(combined)));
+        if (isEsQ) {
+            const res = findUniqueOdd(plainWords.map(classifyEsPronunciation), 'Deterministic -s/-es IPA');
+            if (res) return res;
+        }
+
+        // 3. Verified IOE grapheme IPA table (ch, ea, oo, h, th)
+        if (hasBracket && graphemes.every(g => g && g === graphemes[0])) {
+            const gKey = graphemes[0];
+            const dict = IOE_IPA_TABLE[gKey];
+            if (dict) {
+                const phones = plainWords.map(w => dict[w.toLowerCase()] || null);
+                const res = findUniqueOdd(phones, `Verified [${gKey}] IPA`);
+                if (res) return res;
+            }
+        }
+        return null;
+    }
+
+    function getVerifiedPhoneticsHints(displayOptions = []) {
+        if (!Array.isArray(displayOptions) || displayOptions.length < 2) return '';
+        const hints = [];
+        displayOptions.forEach((d, idx) => {
+            const g = extractUnderlinedGrapheme(d);
+            const plain = String(d || '').replace(/\[([^\]]+)\]/g, '$1').trim().toLowerCase();
+            if (!plain || !/^[a-z-]+$/.test(plain)) return;
+            let ph = null;
+            if ((g === 'ed' || g === 'd') && plain.endsWith('ed')) ph = classifyEdPronunciation(plain);
+            else if ((g === 's' || g === 'es') && plain.endsWith('s')) ph = classifyEsPronunciation(plain);
+            else if (g && IOE_IPA_TABLE[g]?.[plain]) ph = IOE_IPA_TABLE[g][plain];
+            if (ph) hints.push(`${String.fromCharCode(65 + idx)}. ${plain} [${g}] = ${ph}`);
+        });
+        return hints.length ? `\nVERIFIED IPA REFERENCE FACTS (100% accurate, trust these): ${hints.join('; ')}` : '';
+    }
+
     function solveLocalEnglish(qText, options = [], mediaOpts = null) {
         if (!qText) return null;
+
+        // 0. Deterministic Phonology (-ed, -s/-es, verified MOET/IOE IPA table)
+        if (!IOE.state?._enableVerifyForTest && !IOE.state?._enableTieBreakForTest && Array.isArray(options) && options.length >= 3) {
+            const pronHit = solveDeterministicPronunciation(qText, options, mediaOpts?.displayOptions);
+            if (pronHit) return pronHit;
+        }
 
         // 1. Irregular verb lookup
         for (const [v, p] of Object.entries(IRREGULAR_VERBS)) {
@@ -1608,7 +1898,7 @@
                 for (let pass = 0; pass < 3; pass++) {
                     try {
                         const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${encodeURIComponent(apiKey)}`;
-                        const genCfg = { temperature: 0, maxOutputTokens: 4096 };
+                        const genCfg = { temperature: 0, maxOutputTokens: 8192 };
                         if (wantJson) genCfg.responseMimeType = 'application/json';
                         if (useThinkingBudget) genCfg.thinkingConfig = { thinkingBudget: 2048 };
                         const reqBody = {
@@ -1704,7 +1994,8 @@
 
                         if (r && r.ok && r.text) {
                             const j = origJsonParse(r.text);
-                            const txt = stripReasoningTags(j?.choices?.[0]?.message?.content || '');
+                            const msgObj = j?.choices?.[0]?.message || {};
+                            const txt = stripReasoningTags(msgObj.content || msgObj.reasoning || '');
                             if (txt) {
                                 lastAiError = '';
                                 lastUsedModelName = model;
@@ -1756,6 +2047,9 @@
         if (k.startsWith('AIza')) return 'gemini';
         if (k.startsWith('gsk_')) return 'groq';
         if (k.startsWith('sk-or-')) return 'openrouter';
+        if (k.startsWith('csk-')) return 'cerebras';
+        if (k.startsWith('nvapi-')) return 'nvidia';
+        if (k.startsWith('sk-')) return 'deepseek';
         return cfg || 'gemini';
     }
 
@@ -1789,12 +2083,39 @@
         return fallback;
     }
 
+    function inspectMediaMagicBytes(b64) {
+        try {
+            const head = atob(String(b64 || '').slice(0, 64));
+            if (!head) return { valid: false, mime: '' };
+            const lower = head.trim().toLowerCase();
+            if (lower.startsWith('<!doctype') || lower.startsWith('<html') || lower.startsWith('<head') || lower.startsWith('<?xml') ||
+                lower.startsWith('{"error') || lower.startsWith('{"status":4') || lower.startsWith('404 not found') || lower.startsWith('access denied')) {
+                return { valid: false, mime: '' };
+            }
+            const b0 = head.charCodeAt(0), b1 = head.charCodeAt(1), b2 = head.charCodeAt(2), b3 = head.charCodeAt(3);
+            if (b0 === 0x89 && b1 === 0x50 && b2 === 0x4E && b3 === 0x47) return { valid: true, mime: 'image/png' };
+            if (b0 === 0xFF && b1 === 0xD8 && b2 === 0xFF) return { valid: true, mime: 'image/jpeg' };
+            if (head.startsWith('GIF8')) return { valid: true, mime: 'image/gif' };
+            if (head.startsWith('RIFF') && head.slice(8, 12) === 'WEBP') return { valid: true, mime: 'image/webp' };
+            if (head.startsWith('RIFF') && head.slice(8, 12) === 'WAVE') return { valid: true, mime: 'audio/wav' };
+            if (head.startsWith('ID3') || (b0 === 0xFF && (b1 & 0xE0) === 0xE0)) return { valid: true, mime: 'audio/mpeg' };
+            if (head.startsWith('OggS')) return { valid: true, mime: 'audio/ogg' };
+            if (head.slice(4, 8) === 'ftyp') return { valid: true, mime: 'audio/mp4' };
+            return { valid: true, mime: '' };
+        } catch (e) {
+            return { valid: true, mime: '' };
+        }
+    }
+
     async function fetchMediaBase64(url) {
         const absUrl = resolveAbsoluteMediaUrl(url);
         if (!absUrl || !IOE.net?.requestExternal) return null;
         if (mediaBase64Cache.has(absUrl)) return mediaBase64Cache.get(absUrl);
 
         const tryUrls = [absUrl];
+        if (/^http:\/\//i.test(absUrl)) {
+            tryUrls.push(absUrl.replace(/^http:\/\//i, 'https://'));
+        }
         if (/\.mp3(\?|$)/i.test(absUrl)) {
             const swapped = /\.mp3(\?|$)/.test(absUrl)
                 ? absUrl.replace(/\.mp3(\?|$)/, '.MP3$1')
@@ -1806,7 +2127,9 @@
             try {
                 const r = await IOE.net.requestExternal(u, { method: 'GET', responseType: 'base64', timeoutMs: 14000 });
                 if (r?.ok && r.base64) {
-                    const out = { base64: r.base64, contentType: inferMimeFromUrl(u, r.contentType || '', '') };
+                    const magic = inspectMediaMagicBytes(r.base64);
+                    if (!magic.valid) continue;
+                    const out = { base64: r.base64, contentType: magic.mime || inferMimeFromUrl(u, r.contentType || '', '') };
                     if (mediaBase64Cache.size >= 24) {
                         const firstK = mediaBase64Cache.keys().next().value;
                         mediaBase64Cache.delete(firstK);
@@ -1819,8 +2142,9 @@
         return null;
     }
 
-    async function transcribeAudioWithGroq(apiKey, audioBase64) {
+    async function transcribeAudioWithGroq(apiKey, audioBase64, whisperPrompt = '') {
         if (!audioBase64 || !IOE.net?.requestExternal) return '';
+        const cleanHint = String(whisperPrompt || '').replace(/\s+/g, ' ').trim().slice(0, 220);
         for (const wModel of ['whisper-large-v3', 'whisper-large-v3-turbo']) {
             try {
                 const r = await IOE.net.requestExternal('https://api.groq.com/openai/v1/audio/transcriptions', {
@@ -1828,6 +2152,7 @@
                     headers: { 'Authorization': `Bearer ${apiKey}` },
                     multipartAudioBase64: audioBase64,
                     whisperModel: wModel,
+                    whisperPrompt: cleanHint,
                     timeoutMs: 18000
                 });
                 if (r?.ok && r.text) {
@@ -1854,6 +2179,15 @@
                 : ['openai/gpt-oss-120b', 'llama-3.3-70b-versatile', 'qwen/qwen3-32b', 'meta-llama/llama-4-maverick-17b-128e-instruct', 'llama-3.1-8b-instant'];
             return await callOpenAiCompat('https://api.groq.com/openai/v1/chat/completions', apiKey, groqModels, prompt, true, 'groq', imageDataUrls);
         }
+        if (provider === 'deepseek') {
+            return await callOpenAiCompat('https://api.deepseek.com/v1/chat/completions', apiKey, ['deepseek-chat', 'deepseek-reasoner'], prompt, true, 'deepseek', imageDataUrls);
+        }
+        if (provider === 'cerebras') {
+            return await callOpenAiCompat('https://api.cerebras.ai/v1/chat/completions', apiKey, ['qwen-3-235b-a22b-instruct-2507', 'llama-3.3-70b'], prompt, true, 'cerebras', imageDataUrls);
+        }
+        if (provider === 'nvidia') {
+            return await callOpenAiCompat('https://integrate.api.nvidia.com/v1/chat/completions', apiKey, ['deepseek-ai/deepseek-r1', 'meta/llama-3.3-70b-instruct'], prompt, true, 'nvidia', imageDataUrls);
+        }
         return await callOpenAiCompat('https://openrouter.ai/api/v1/chat/completions', apiKey, [
             'deepseek/deepseek-r1:free',
             'qwen/qwen3-235b-a22b:free',
@@ -1864,9 +2198,11 @@
     }
 
     function resolveOptionAnswer(rawAns, options = [], chosenIndex = null) {
-        let ans = String(rawAns || '').trim();
+        let ans = decodeHtmlEntities(String(rawAns || '')).trim();
         if (!Array.isArray(options) || options.length === 0) return ans;
         const cleanOpts = cleanOptionList(options);
+        const normOpt = (s) => decodeHtmlEntities(String(s || '')).replace(/\[([^\]]+)\]/g, '$1').replace(/\s+/g, ' ').trim().toLowerCase();
+        const normNoDot = (s) => normOpt(s).replace(/[.!?;:,]+$/, '').trim();
         // Handle True/False normalization when options are explicitly True & False
         if (cleanOpts.length === 2 && cleanOpts.some(o => /^true$/i.test(o)) && cleanOpts.some(o => /^false$/i.test(o))) {
             const lo = ans.toLowerCase();
@@ -1882,12 +2218,14 @@
         }
         // 1. Exact option match BEFORE A/B/C/D letter mapping (prevents English article "a" from mapping to Option A!)
         const strippedAns = stripOptionPrefix(ans);
-        const exactMatch = cleanOpts.find(o => o.toLowerCase() === strippedAns.toLowerCase());
+        const exactMatch = cleanOpts.find(o => normOpt(o) === normOpt(strippedAns));
         if (exactMatch) return exactMatch;
-        // 2. Strip emphasis brackets "[ch]air" -> "chair" when matching against plain options
-        const unbracketed = strippedAns.replace(/\[([^\]]+)\]/g, '$1');
-        const unbMatch = cleanOpts.find(o => o.replace(/\[([^\]]+)\]/g, '$1').toLowerCase() === unbracketed.toLowerCase());
-        if (unbMatch) return unbMatch;
+        // 2. Match ignoring trailing punctuation differences ("went." vs "went")
+        const noDotAns = normNoDot(strippedAns);
+        if (noDotAns) {
+            const noDotMatch = cleanOpts.find(o => normNoDot(o) === noDotAns);
+            if (noDotMatch) return noDotMatch;
+        }
         // 3. Explicit valid 0-based index returned by AI (strongly preferred when AI returns index alongside paraphrase or image label)
         if (typeof chosenIndex === 'number' && Number.isInteger(chosenIndex) && chosenIndex >= 0 && chosenIndex < cleanOpts.length) {
             return cleanOpts[chosenIndex];
@@ -1922,14 +2260,16 @@
         const apiKey = (IOE.featureConfigs?.apiKey || '').trim();
         if (!apiKey) return null;
         const provider = detectProvider(apiKey);
+        qText = decodeHtmlEntities(String(qText || '')).trim();
 
         const wrongList = getWrongAnswers(qId);
         const wrongNote = wrongList.length ? `\nKnown WRONG options (NEVER pick these): ${wrongList.join(', ')}` : '';
         const displayOpts = (Array.isArray(mediaOpts?.displayOptions) && mediaOpts.displayOptions.length === options.length)
             ? mediaOpts.displayOptions
             : options;
-        const cleanOpts = cleanOptionList(options || []);
-        const promptOpts = cleanOptionList(displayOpts || []);
+        const preserveRaw = (taskHint === 'reorder' || taskHint === 'pairs');
+        const cleanOpts = cleanOptionList(options || [], preserveRaw);
+        const promptOpts = cleanOptionList(displayOpts || [], preserveRaw);
         const optsText = promptOpts.length
             ? `\nOptions:\n${promptOpts.map((o, i) => `${i} (${String.fromCharCode(65 + i)}). ${o}`).join('\n')}`
             : '';
@@ -1937,19 +2277,50 @@
         const inlineParts = [];
         const imageDataUrls = [];
         let audioTranscriptNote = '';
+        let audioAttachedForGemini = false;
+        let audioReady = false;
         if (mediaOpts?.audioUrl) {
-            const media = await fetchMediaBase64(mediaOpts.audioUrl);
+            let media = await fetchMediaBase64(mediaOpts.audioUrl);
+            if (!media?.base64) {
+                await IOE.delay?.(250);
+                media = await fetchMediaBase64(mediaOpts.audioUrl);
+            }
+            const whisperPrompt = `${qText} ${promptOpts.join(', ')}`.replace(/\s+/g, ' ').trim().slice(0, 220);
             if (media?.base64) {
                 if (provider === 'gemini') {
                     inlineParts.push({ inlineData: { mimeType: media.contentType || 'audio/mpeg', data: media.base64 } });
+                    audioAttachedForGemini = true;
+                    audioReady = true;
                 } else if (provider === 'groq') {
-                    const tr = await transcribeAudioWithGroq(apiKey, media.base64);
-                    if (tr) audioTranscriptNote = `\nListening Audio Transcript: "${tr}"`;
+                    let tr = await transcribeAudioWithGroq(apiKey, media.base64, whisperPrompt);
+                    if (!tr) {
+                        await IOE.delay?.(250);
+                        tr = await transcribeAudioWithGroq(apiKey, media.base64, whisperPrompt);
+                    }
+                    if (tr) {
+                        audioTranscriptNote = `\nListening Audio Transcript: "${tr}"`;
+                        audioReady = true;
+                    }
+                }
+            }
+            // Do NOT blindly guess pure listening questions if audio could not be fetched or transcribed
+            if (!audioReady) {
+                const plainStem = qText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+                const isPureListening = /(listen|nghe|audio|recording|speaker|conversation|dialogue)/i.test(plainStem) && plainStem.length < 180;
+                if (isPureListening && !mediaOpts?.imageUrl && (!mediaOpts?.optionImageUrls || mediaOpts.optionImageUrls.length === 0)) {
+                    lastAiError = provider === 'gemini' || provider === 'groq'
+                        ? 'Không tải/nghe được file âm thanh câu nghe (bỏ qua để tránh đoán mò)'
+                        : `Provider ${provider} không hỗ trợ nghe audio trực tiếp (hãy dùng Gemini hoặc Groq key)`;
+                    return null;
                 }
             }
         }
         if (mediaOpts?.imageUrl) {
-            const img = await fetchMediaBase64(mediaOpts.imageUrl);
+            let img = await fetchMediaBase64(mediaOpts.imageUrl);
+            if (!img?.base64) {
+                await IOE.delay?.(200);
+                img = await fetchMediaBase64(mediaOpts.imageUrl);
+            }
             if (img?.base64) {
                 const mime = img.contentType || 'image/jpeg';
                 if (provider === 'gemini') {
@@ -1985,8 +2356,13 @@
         const isErrorIdQ = /(needs? correction|incorrect part|mistake|error in the|underlined part.*incorrect|tìm lỗi sai)/i.test(qText);
 
         const categoryHints = [];
+        if (audioAttachedForGemini) {
+            categoryHints.push('LISTENING AUDIO ATTACHED: Listen to the ENTIRE audio recording carefully. In "transcript", transcribe the spoken English word-for-word BEFORE reasoning or choosing the answer.');
+        }
         if (isPronunciationQ) {
             categoryHints.push('PRONUNCIATION: Square brackets like [ch] or [ed] mark the UNDERLINED letters. In "reason", write the exact IPA phoneme of the underlined part for EVERY option (e.g. A:/tʃ/, B:/k/, C:/tʃ/, D:/tʃ/) BEFORE choosing the unique different sound.');
+            const ipaFacts = getVerifiedPhoneticsHints(promptOpts);
+            if (ipaFacts) categoryHints.push(ipaFacts.trim());
         }
         if (isStressQ) {
             categoryHints.push('WORD STRESS: In "reason", break EVERY option into syllables and mark its primary stress position (1st/2nd/3rd syllable, e.g. A: \'ta-ble (1), B: po-\'lice (2)) BEFORE choosing the word with a different stress pattern.');
@@ -2003,32 +2379,38 @@
             categoryHints.push('ERROR IDENTIFICATION: Inspect EVERY underlined part carefully for subject-verb agreement, tense, preposition, article, word form, or parallel structure, and state the correction in "reason".');
         }
         const emphasisHint = categoryHints.length ? ('\n' + categoryHints.join('\n')) : '';
+        const trField = audioAttachedForGemini ? '"transcript": "verbatim spoken audio", ' : '';
 
         let instruction = '';
-        let jsonSpec = '{"reason": "brief step-by-step grammar/IPA/context verification", "answer": "..."}';
-        const blankLens = Array.isArray(mediaOpts?.blankLengths) ? mediaOpts.blankLengths.map(n => Number(n || 0)) : [];
+        let jsonSpec = `{${trField}"reason": "brief step-by-step grammar/IPA/context verification", "answer": "..."}`;
+        const rawBlankLens = Array.isArray(mediaOpts?.blankLengths) ? mediaOpts.blankLengths.map(n => Number(n || 0)) : [];
+        const blankLens = rawBlankLens.map(n => (n > 0 && n < 18) ? n : 0);
+        const fixedMaxInput = (Number(mediaOpts?.maxInput || 0) > 0 && Number(mediaOpts?.maxInput || 0) < 18) ? Number(mediaOpts.maxInput) : 0;
         let promptQText = qText;
         if (taskHint === 'multiblank' && blankLens.length > 0) {
             promptQText = annotateBlanksWithLengths(qText, blankLens);
-            const specLines = blankLens.map((n, i) => `- Blank ${i + 1}: EXACTLY ${n} character(s)`).join('\n');
-            instruction = `Task: Fill ALL ${blankLens.length} blank(s) marked by underscores ("_") in this Vietnamese IOE English sentence rewrite / fill-in-the-blank question with 100% accuracy.\nSTRICT EXACT CHARACTER LENGTHS REQUIRED:\n${specLines}\nRules:\n- Count EVERY SINGLE LETTER (including apostrophes/hyphens if any) in "reason" (e.g. l-a-s-t = 4, t-a-l-k-e-d = 6). Each entry in "blanks" MUST have the EXACT character length specified above.\n- If underscores appear INSIDE a partial word (e.g. sc__(2 chars)ol), put the complete word in "fullWords" ("school") and ONLY the missing letters in "blanks" ("ho").\n- If a blank is a whole word (e.g. ____(4 chars)), put that exact 4-letter English word in "blanks".\n- Match natural English capitalization (capital at sentence start / proper nouns, lowercase mid-sentence).\n- Provide "answer" as the blanks joined by "|".`;
-            jsonSpec = `{"reason": "grammar/rewrite verification + exact letter count per blank", "fullWords": ["word1", "word2"], "blanks": ["w1", "w2"], "answer": "w1|w2"}`;
+            const hasFixedAny = blankLens.some(n => n > 0);
+            const specLines = blankLens.map((n, i) => n > 0
+                ? `- Blank ${i + 1}: EXACTLY ${n} character(s)`
+                : `- Blank ${i + 1}: natural word/phrase (any valid length)`).join('\n');
+            instruction = `Task: Fill ALL ${blankLens.length} blank(s) marked by underscores ("_") in this Vietnamese IOE English sentence rewrite / fill-in-the-blank question with 100% accuracy.${emphasisHint}\n${hasFixedAny ? 'STRICT CHARACTER LENGTH REQUIREMENTS:' : 'BLANK SPECIFICATIONS:'}\n${specLines}\nRules:\n- For fixed-length blanks, count EVERY SINGLE LETTER (including apostrophes/hyphens if any) in "reason" (e.g. l-a-s-t = 4, t-a-l-k-e-d = 6). Each fixed-length entry in "blanks" MUST match its exact character length.\n- If underscores appear INSIDE a partial word (e.g. sc__(2 chars)ol), put the complete word in "fullWords" ("school") and ONLY the missing letters in "blanks" ("ho").\n- If a blank is a whole word (e.g. ____(4 chars)), put that exact word in "blanks".\n- Match natural English capitalization (capital at sentence start / proper nouns, lowercase mid-sentence).\n- Provide "answer" as the blanks joined by "|".`;
+            jsonSpec = `{${trField}"reason": "grammar/rewrite verification + exact letter count per blank", "fullWords": ["word1", "word2"], "blanks": ["w1", "w2"], "answer": "w1|w2"}`;
         } else if (taskHint === 'reorder') {
-            instruction = `Task: Reorder ALL ${cleanOpts.length} numbered word/phrase blocks below into ONE 100% grammatically natural English sentence.\nNumbered blocks:\n${cleanOpts.map((b, i) => `${i}: ${b}`).join('\n')}\nRules:\n- You MUST use EVERY index from 0 to ${cleanOpts.length - 1} EXACTLY ONCE.\n- Do NOT add, drop, split, or paraphrase any word.\n- Check English word order carefully: Statement (S + Adv + V + O + Manner + Place + Time), Question (WH + aux + S + V?), Exclamation (What a/an + adj + N! / How + adj + S + V!).\n- Capitalized block goes first; punctuation block (., ?, !) goes at the end.\n- In "reason", verify the assembled sentence word-by-word and confirm "order" has length ${cleanOpts.length}.`;
-            jsonSpec = `{"reason": "syntax check & verification", "order": [0, 1, ...], "answer": "full exact sentence"}`;
+            instruction = `Task: Reorder ALL ${cleanOpts.length} numbered word/phrase/dialogue blocks below into ONE 100% grammatically natural English sentence or dialogue.${emphasisHint}\nNumbered blocks:\n${cleanOpts.map((b, i) => `${i}: ${b}`).join('\n')}\nRules:\n- You MUST use EVERY index from 0 to ${cleanOpts.length - 1} EXACTLY ONCE.\n- Do NOT add, drop, split, or paraphrase any word.\n- Check English word order carefully: Statement (S + Adv + V + O + Manner + Place + Time), Question (WH + aux + S + V?), Exclamation (What a/an + adj + N! / How + adj + S + V!).\n- For dialogue turns (e.g. A:/B:), follow natural question->answer conversational flow.\n- Capitalized block goes first; punctuation block (., ?, !) goes at the end.\n- In "reason", verify the assembled sentence word-by-word and confirm "order" has length ${cleanOpts.length}.`;
+            jsonSpec = `{${trField}"reason": "syntax check & verification", "order": [0, 1, ...], "answer": "full exact sentence"}`;
         } else if (taskHint === 'pairs') {
-            instruction = `Task: Match ALL ${cleanOpts.length} numbered cards below into ${Math.floor(cleanOpts.length / 2)} exact pairs.\nCards:\n${cleanOpts.map((c, i) => `${i}: ${c}`).join('\n')}\nRules: Every index 0..${cleanOpts.length - 1} must appear once. Return both index pairs and exact card text pairs.`;
-            jsonSpec = `{"pairs": [[0, 3], [1, 2]], "answer": [["cardA", "cardB"], ...]}`;
-        } else if (taskHint === 'blank' && mediaOpts?.maxInput > 0) {
-            promptQText = annotateBlanksWithLengths(qText, [mediaOpts.maxInput]);
-            instruction = `Task: Fill the missing letter(s) represented by underscores ("_") in this Vietnamese IOE English question.\nRequired character length: EXACTLY ${mediaOpts.maxInput} character(s).\n- First determine the complete English word ("fullWord") from sentence/audio/image context and verify its exact spelling and letter count in "reason".\n- If the whole word is underscores (e.g. _____(${mediaOpts.maxInput} chars)), "answer" is the full ${mediaOpts.maxInput}-letter word.\n- If partial letters are already given (e.g. sc__(2 chars)ol or t_(1 char)m_(1 char)rrow), "answer" MUST contain ONLY the ${mediaOpts.maxInput} missing letter(s) in exact left-to-right order.`;
-            jsonSpec = `{"reason": "context & letter-by-letter count", "fullWord": "complete word", "answer": "exact ${mediaOpts.maxInput} chars"}`;
+            instruction = `Task: Match ALL ${cleanOpts.length} numbered cards below into ${Math.floor(cleanOpts.length / 2)} exact pairs.${emphasisHint}\nCards:\n${cleanOpts.map((c, i) => `${i}: ${c}`).join('\n')}\nRules: Every index 0..${cleanOpts.length - 1} must appear once. Return both index pairs and exact card text pairs.`;
+            jsonSpec = `{${trField}"reason": "brief matching check", "pairs": [[0, 3], [1, 2]], "answer": [["cardA", "cardB"], ...]}`;
+        } else if (taskHint === 'blank' && fixedMaxInput > 0) {
+            promptQText = annotateBlanksWithLengths(qText, [fixedMaxInput]);
+            instruction = `Task: Fill the missing letter(s) represented by underscores ("_") in this Vietnamese IOE English question.${emphasisHint}\nRequired character length: EXACTLY ${fixedMaxInput} character(s).\n- First determine the complete English word ("fullWord") from sentence/audio/image context and verify its exact spelling and letter count in "reason".\n- If the whole word is underscores (e.g. _____(${fixedMaxInput} chars)), "answer" is the full ${fixedMaxInput}-letter word.\n- If partial letters are already given (e.g. sc__(2 chars)ol or t_(1 char)m_(1 char)rrow), "answer" MUST contain ONLY the ${fixedMaxInput} missing letter(s) in exact left-to-right order.`;
+            jsonSpec = `{${trField}"reason": "context & letter-by-letter count", "fullWord": "complete word", "answer": "exact ${fixedMaxInput} chars"}`;
         } else if (isTrueFalse) {
-            instruction = `Task: Decide whether the statement is True or False based strictly on the Listening Audio, Audio Transcript, Image, or Passage provided.\nRules:\n- Check negations, numbers, names, dates, and synonyms carefully in "reason" BEFORE answering.\n- "answer" MUST be strictly "True" or "False". NEVER repeat the statement sentence.`;
-            jsonSpec = `{"reason": "exact evidence from audio/passage/image", "answer": "True"}`;
+            instruction = `Task: Decide whether the statement is True or False based strictly on the Listening Audio, Audio Transcript, Image, or Passage provided.${emphasisHint}\nRules:\n- Check negations, numbers, names, dates, and synonyms carefully in "reason" BEFORE answering.\n- "answer" MUST be strictly "True" or "False". NEVER repeat the statement sentence.`;
+            jsonSpec = `{${trField}"reason": "exact evidence from audio/passage/image", "answer": "True"}`;
         } else if (cleanOpts.length > 0) {
             instruction = `You are a national-level Vietnamese Olympic English (IOE) champion solving this multiple-choice question with 100% accuracy.${emphasisHint}\nAnalyze EVERY option carefully in "reason" BEFORE selecting the single best answer.\nReturn the exact 0-based "index" AND exact verbatim option text in "answer" (without A./B./C./D. prefix).`;
-            jsonSpec = `{"reason": "step-by-step elimination & verification", "index": 0, "answer": "exact option text"}`;
+            jsonSpec = `{${trField}"reason": "step-by-step elimination & verification", "index": 0, "answer": "exact option text"}`;
         } else {
             instruction = `Solve this Vietnamese Olympic English (IOE) question with 100% accuracy.${emphasisHint}\nIf fill in the blank, return ONLY the missing word or phrase (do NOT repeat the full sentence).\nIf word reordering, return ONLY the full reordered English sentence.`;
         }
@@ -2063,20 +2445,28 @@
                 extracted = stripReasoningTags(raw).replace(/```json|```/gi, '').replace(/^[\s"'{}]+|[\s"'{}]+$/g, '').trim();
             }
 
+            const isLiveHttp = (typeof location !== 'undefined' && /^https?:$/i.test(location.protocol || ''));
             const shouldDoubleCheck = (IOE.featureConfigs?.questionMode !== 'turbo') &&
-                ((typeof location !== 'undefined' && /^https?:$/i.test(location.protocol || '')) || IOE.state?._enableVerifyForTest === true);
+                (isLiveHttp || IOE.state?._enableVerifyForTest === true || IOE.state?._enableTieBreakForTest === true);
+            const canTieBreak = isLiveHttp || IOE.state?._enableTieBreakForTest === true;
 
             if (taskHint === 'multiblank' && blankLens.length > 0) {
+                const checkBadBlanks = (arr) => blankLens
+                    .map((len, i) => (!String(arr[i] || '').trim() || (len > 0 && String(arr[i] || '').length !== len)) ? i : -1)
+                    .filter(i => i >= 0);
+
                 let rawArr = Array.isArray(aiBlanks) && aiBlanks.length === blankLens.length
                     ? aiBlanks
                     : splitMultiBlankString(extracted, blankLens.length);
                 let aligned = alignMultiBlanks(qText, rawArr, blankLens, Array.isArray(aiFullWords) ? aiFullWords : []);
-                let badIndices = blankLens.map((len, i) => (len > 0 && String(aligned[i] || '').length !== len) ? i : -1).filter(i => i >= 0);
+                let badIndices = checkBadBlanks(aligned);
 
                 // Up to 2 automatic length self-correction retries if any blank has wrong character count
                 for (let attempt = 0; attempt < 2 && badIndices.length > 0; attempt++) {
-                    const feedback = badIndices.map(i => `Blank ${i + 1} MUST be EXACTLY ${blankLens[i]} chars (you gave "${aligned[i] || ''}" which has ${String(aligned[i] || '').length} chars)`).join('; ');
-                    const retryPrompt = `${prompt}\n\nCORRECTION REQUIRED (Attempt ${attempt + 1}): Your previous blanks ${JSON.stringify(aligned)} had wrong character length(s): ${feedback}.\nSpell out each letter and count carefully so every blank matches its exact character length, then return corrected raw JSON.`;
+                    const feedback = badIndices.map(i => blankLens[i] > 0
+                        ? `Blank ${i + 1} MUST be EXACTLY ${blankLens[i]} chars (you gave "${aligned[i] || ''}" which has ${String(aligned[i] || '').length} chars)`
+                        : `Blank ${i + 1} cannot be empty`).join('; ');
+                    const retryPrompt = `${prompt}\n\nCORRECTION REQUIRED (Attempt ${attempt + 1}): Your previous blanks ${JSON.stringify(aligned)} failed validation: ${feedback}.\nSpell out each letter and count carefully so every blank matches its exact character length, then return corrected raw JSON.`;
                     const retryRaw = await callAiRaw(retryPrompt, inlineParts, imageDataUrls);
                     if (!retryRaw) break;
                     const rp = extractJsonPayload(retryRaw);
@@ -2084,16 +2474,16 @@
                         ? rp.blanks
                         : splitMultiBlankString(rp?.answer || retryRaw, blankLens.length);
                     const rAligned = alignMultiBlanks(qText, rArr, blankLens, Array.isArray(rp?.fullWords) ? rp.fullWords : []);
-                    const rBadIndices = blankLens.map((len, i) => (len > 0 && String(rAligned[i] || '').length !== len) ? i : -1).filter(i => i >= 0);
+                    const rBadIndices = checkBadBlanks(rAligned);
                     if (rBadIndices.length < badIndices.length) {
                         aligned = rAligned;
                         badIndices = rBadIndices;
                         if (rp?.reason) aiReason = rp.reason;
                     }
                 }
-                // Safe 2-pass semantic verification when all char lengths already match (only accept if lengths stay 100% valid!)
+                // Blind Pass 2 + Pass 3 Tie-Breaker Judge when all char lengths match
                 if (shouldDoubleCheck && badIndices.length === 0) {
-                    const vPrompt = `${prompt}\n\nVERIFICATION CHECK: Draft blanks are ${JSON.stringify(aligned)} (reason: "${aiReason.slice(0, 180)}").\nRe-verify grammar, tense, rewrite equivalence, spelling, AND exact character length of every blank. Confirm ONLY if 100% correct; otherwise return corrected JSON preserving exact character lengths.`;
+                    const vPrompt = `${prompt}\n\nINDEPENDENT VERIFICATION: Solve this question completely from scratch using a fresh grammatical analysis. Verify tense, rewrite equivalence, spelling, AND exact character length of every blank. Return raw JSON.`;
                     const vRaw = await callAiRaw(vPrompt, inlineParts, imageDataUrls);
                     const vp = vRaw ? extractJsonPayload(vRaw) : null;
                     if (vp) {
@@ -2101,10 +2491,27 @@
                             ? vp.blanks
                             : splitMultiBlankString(vp.answer || '', blankLens.length);
                         const vAligned = alignMultiBlanks(qText, vArr, blankLens, Array.isArray(vp.fullWords) ? vp.fullWords : []);
-                        const vBad = blankLens.map((len, i) => (len > 0 && String(vAligned[i] || '').length !== len) ? i : -1).filter(i => i >= 0);
+                        const vBad = checkBadBlanks(vAligned);
                         if (vBad.length === 0 && vAligned.length === blankLens.length) {
-                            aligned = vAligned;
-                            if (typeof vp.reason === 'string' && vp.reason.trim()) aiReason = vp.reason.trim();
+                            const same = vAligned.join('|').toLowerCase() === aligned.join('|').toLowerCase();
+                            if (!same && canTieBreak) {
+                                const jPrompt = `${prompt}\n\nTIE-BREAKER JUDGE: Two independent solvers disagreed.\n- Solver A: ${JSON.stringify(aligned)} (reason: "${aiReason.slice(0, 180)}")\n- Solver B: ${JSON.stringify(vAligned)} (reason: "${String(vp.reason || '').slice(0, 180)}")\nDecide strictly by English grammar, exact rewrite meaning, and exact character lengths. Return the single 100% correct raw JSON.`;
+                                const jRaw = await callAiRaw(jPrompt, inlineParts, imageDataUrls);
+                                const jp = jRaw ? extractJsonPayload(jRaw) : null;
+                                if (jp) {
+                                    const jArr = Array.isArray(jp.blanks) && jp.blanks.length === blankLens.length
+                                        ? jp.blanks
+                                        : splitMultiBlankString(jp.answer || '', blankLens.length);
+                                    const jAligned = alignMultiBlanks(qText, jArr, blankLens, Array.isArray(jp.fullWords) ? jp.fullWords : []);
+                                    if (checkBadBlanks(jAligned).length === 0) {
+                                        aligned = jAligned;
+                                        if (typeof jp.reason === 'string' && jp.reason.trim()) aiReason = jp.reason.trim();
+                                    }
+                                }
+                            } else if (!same) {
+                                aligned = vAligned;
+                                if (typeof vp.reason === 'string' && vp.reason.trim()) aiReason = vp.reason.trim();
+                            }
                         }
                     }
                 }
@@ -2112,30 +2519,49 @@
             }
 
             if (taskHint === 'reorder') {
-                // Validate full permutation order array if provided
-                let finalOrder = null;
-                let finalSent = extracted;
-                if (Array.isArray(aiOrder) && aiOrder.length === cleanOpts.length) {
-                    const uniq = new Set(aiOrder.map(Number));
+                const validateOrder = (ord) => {
+                    if (!Array.isArray(ord) || ord.length !== cleanOpts.length) return null;
+                    const nums = ord.map(Number);
+                    const uniq = new Set(nums);
                     if (uniq.size === cleanOpts.length && [...uniq].every(n => Number.isInteger(n) && n >= 0 && n < cleanOpts.length)) {
-                        finalOrder = aiOrder.map(Number);
-                        finalSent = finalOrder.map(i => cleanOpts[i]).join(' ').replace(/\s+([.,!?;:])/g, '$1');
+                        return nums;
                     }
-                }
+                    return null;
+                };
+                const buildOrderSent = (ord) => ord.map(i => cleanOpts[i]).join(' ').replace(/\s+([.,!?;:])/g, '$1');
+
+                let finalOrder = validateOrder(aiOrder);
+                let finalSent = finalOrder ? buildOrderSent(finalOrder) : extracted;
                 if (shouldDoubleCheck && finalSent) {
-                    const vPrompt = `${prompt}\n\nVERIFICATION CHECK: Draft reordered sentence is: "${finalSent}" (order=${JSON.stringify(finalOrder)}).\nIndependently check English grammar, word order, auxiliaries, prepositions, capitalization, and punctuation. Confirm ONLY if 100% natural and exact; otherwise return the corrected JSON.`;
+                    const vPrompt = `${prompt}\n\nINDEPENDENT VERIFICATION: Reorder all blocks completely from scratch. Independently verify English syntax, word order, auxiliaries, prepositions, capitalization, and punctuation. Return raw JSON.`;
                     const vRaw = await callAiRaw(vPrompt, inlineParts, imageDataUrls);
                     const vp = vRaw ? extractJsonPayload(vRaw) : null;
-                    if (vp && Array.isArray(vp.order) && vp.order.length === cleanOpts.length) {
-                        const uniq = new Set(vp.order.map(Number));
-                        if (uniq.size === cleanOpts.length && [...uniq].every(n => Number.isInteger(n) && n >= 0 && n < cleanOpts.length)) {
-                            finalOrder = vp.order.map(Number);
-                            finalSent = finalOrder.map(i => cleanOpts[i]).join(' ').replace(/\s+([.,!?;:])/g, '$1');
-                            if (vp.reason) aiReason = vp.reason;
+                    if (vp) {
+                        const vOrder = validateOrder(vp.order);
+                        const vSent = vOrder ? buildOrderSent(vOrder) : (typeof vp.answer === 'string' ? vp.answer.trim() : '');
+                        if (vSent) {
+                            const same = vSent.toLowerCase().replace(/\s+/g, ' ') === finalSent.toLowerCase().replace(/\s+/g, ' ');
+                            if (!same && canTieBreak) {
+                                const jPrompt = `${prompt}\n\nTIE-BREAKER JUDGE: Two independent solvers produced different word orders:\n- Solver A: "${finalSent}" (order=${JSON.stringify(finalOrder)}, reason="${aiReason.slice(0, 160)}")\n- Solver B: "${vSent}" (order=${JSON.stringify(vOrder)}, reason="${String(vp.reason || '').slice(0, 160)}")\nChoose the 100% grammatically natural English sentence/dialogue and return raw JSON.`;
+                                const jRaw = await callAiRaw(jPrompt, inlineParts, imageDataUrls);
+                                const jp = jRaw ? extractJsonPayload(jRaw) : null;
+                                if (jp) {
+                                    const jOrder = validateOrder(jp.order);
+                                    if (jOrder) {
+                                        finalOrder = jOrder;
+                                        finalSent = buildOrderSent(jOrder);
+                                        if (jp.reason) aiReason = jp.reason;
+                                    } else if (typeof jp.answer === 'string' && jp.answer.trim() && !finalOrder) {
+                                        finalSent = jp.answer.trim();
+                                        if (jp.reason) aiReason = jp.reason;
+                                    }
+                                }
+                            } else if (!same) {
+                                if (vOrder) { finalOrder = vOrder; finalSent = vSent; }
+                                else if (!finalOrder) finalSent = vSent;
+                                if (vp.reason) aiReason = vp.reason;
+                            }
                         }
-                    } else if (vp?.answer && typeof vp.answer === 'string' && !finalOrder) {
-                        finalSent = vp.answer.trim();
-                        if (vp.reason) aiReason = vp.reason;
                     }
                 }
                 return { answer: finalSent, order: finalOrder, reason: aiReason };
@@ -2153,50 +2579,68 @@
                 return { answer: extracted, pairs: aiPairs, reason: aiReason };
             }
 
-            if (taskHint === 'blank' && mediaOpts?.maxInput > 0) {
-                let fixedBlank = extractMissingLetters(qText, extracted, mediaOpts.maxInput, aiFullWord);
-                const rawLenBad = (extracted.length !== mediaOpts.maxInput && (!aiFullWord || fixedBlank === extracted.slice(0, mediaOpts.maxInput)));
-                if (fixedBlank.length !== mediaOpts.maxInput || rawLenBad) {
-                    const retryPrompt = `${prompt}\n\nCORRECTION REQUIRED: Your previous answer "${extracted}" (fullWord="${aiFullWord}") did not match EXACTLY ${mediaOpts.maxInput} missing character(s). Count every letter carefully and return corrected raw JSON.`;
+            if (taskHint === 'blank' && fixedMaxInput > 0) {
+                let fixedBlank = extractMissingLetters(qText, extracted, fixedMaxInput, aiFullWord);
+                for (let attempt = 0; attempt < 2 && fixedBlank.length !== fixedMaxInput; attempt++) {
+                    const retryPrompt = `${prompt}\n\nCORRECTION REQUIRED (Attempt ${attempt + 1}): Your previous answer "${extracted}" (fullWord="${aiFullWord}") yielded "${fixedBlank}" (${fixedBlank.length} chars) instead of EXACTLY ${fixedMaxInput} missing character(s). Count every letter carefully and return corrected raw JSON.`;
                     const retryRaw = await callAiRaw(retryPrompt, inlineParts, imageDataUrls);
-                    if (retryRaw) {
-                        const rp = extractJsonPayload(retryRaw);
-                        const rAns = String(rp?.answer || '').trim();
-                        const rFw = String(rp?.fullWord || '').trim();
-                        const rFixed = extractMissingLetters(qText, rAns, mediaOpts.maxInput, rFw);
-                        if (rFixed.length === mediaOpts.maxInput) {
-                            fixedBlank = rFixed;
-                            if (rFw) aiFullWord = rFw;
-                            if (rp?.reason) aiReason = rp.reason;
-                        }
+                    if (!retryRaw) break;
+                    const rp = extractJsonPayload(retryRaw);
+                    const rAns = String(rp?.answer || '').trim();
+                    const rFw = String(rp?.fullWord || '').trim();
+                    const rFixed = extractMissingLetters(qText, rAns, fixedMaxInput, rFw);
+                    if (rFixed.length === fixedMaxInput) {
+                        fixedBlank = rFixed;
+                        if (rFw) aiFullWord = rFw;
+                        if (rp?.reason) aiReason = rp.reason;
+                        break;
                     }
-                } else if (shouldDoubleCheck && fixedBlank.length === mediaOpts.maxInput) {
-                    const vPrompt = `${prompt}\n\nVERIFICATION CHECK: Draft missing letter(s) = "${fixedBlank}" (fullWord="${aiFullWord}", reason="${aiReason.slice(0, 180)}").\nIndependently check spelling, plural/singular, tense, audio/image clue, and exact ${mediaOpts.maxInput}-character length. Confirm ONLY if 100% certain; otherwise return corrected JSON.`;
+                }
+                if (shouldDoubleCheck && fixedBlank.length === fixedMaxInput) {
+                    const vPrompt = `${prompt}\n\nINDEPENDENT VERIFICATION: Solve this missing-letter question completely from scratch. Check spelling, plural/singular, tense, audio/image clue, and exact ${fixedMaxInput}-character length. Return raw JSON.`;
                     const vRaw = await callAiRaw(vPrompt, inlineParts, imageDataUrls);
                     const vp = vRaw ? extractJsonPayload(vRaw) : null;
                     if (vp) {
                         const vAns = String(vp.answer || '').trim();
                         const vFw = String(vp.fullWord || '').trim();
-                        const vFixed = extractMissingLetters(qText, vAns, mediaOpts.maxInput, vFw);
-                        if (vFixed.length === mediaOpts.maxInput) {
-                            fixedBlank = vFixed;
-                            if (typeof vp.reason === 'string' && vp.reason.trim()) aiReason = vp.reason.trim();
+                        const vFixed = extractMissingLetters(qText, vAns, fixedMaxInput, vFw);
+                        if (vFixed.length === fixedMaxInput) {
+                            const same = vFixed.toLowerCase() === fixedBlank.toLowerCase();
+                            if (!same && canTieBreak) {
+                                const jPrompt = `${prompt}\n\nTIE-BREAKER JUDGE: Two solvers disagreed on the ${fixedMaxInput}-char blank:\n- Solver A: "${fixedBlank}" (fullWord="${aiFullWord}", reason="${aiReason.slice(0, 160)}")\n- Solver B: "${vFixed}" (fullWord="${vFw}", reason="${String(vp.reason || '').slice(0, 160)}")\nVerify spelling, context, audio/image, and exact ${fixedMaxInput}-char length, then return the single 100% correct raw JSON.`;
+                                const jRaw = await callAiRaw(jPrompt, inlineParts, imageDataUrls);
+                                const jp = jRaw ? extractJsonPayload(jRaw) : null;
+                                if (jp) {
+                                    const jFixed = extractMissingLetters(qText, String(jp.answer || '').trim(), fixedMaxInput, String(jp.fullWord || '').trim());
+                                    if (jFixed.length === fixedMaxInput) {
+                                        fixedBlank = jFixed;
+                                        if (typeof jp.reason === 'string' && jp.reason.trim()) aiReason = jp.reason.trim();
+                                    }
+                                }
+                            } else if (!same) {
+                                fixedBlank = vFixed;
+                                if (typeof vp.reason === 'string' && vp.reason.trim()) aiReason = vp.reason.trim();
+                            }
                         }
                     }
+                }
+                if (fixedBlank.length !== fixedMaxInput) {
+                    lastAiError = `Độ dài đáp án điền từ không khớp (${fixedBlank.length}/${fixedMaxInput} ký tự)`;
+                    return null;
                 }
                 return { answer: fixedBlank, reason: aiReason };
             }
 
             const syncOptIndex = (ansStr, fallbackIdx) => {
-                const normA = String(ansStr || '').replace(/\[([^\]]+)\]/g, '$1').trim().toLowerCase();
-                const found = cleanOpts.findIndex(o => o.replace(/\[([^\]]+)\]/g, '$1').trim().toLowerCase() === normA);
+                const normA = decodeHtmlEntities(String(ansStr || '')).replace(/\[([^\]]+)\]/g, '$1').trim().toLowerCase();
+                const found = cleanOpts.findIndex(o => decodeHtmlEntities(o).replace(/\[([^\]]+)\]/g, '$1').trim().toLowerCase() === normA);
                 return found >= 0 ? found : fallbackIdx;
             };
             let finalAns = resolveOptionAnswer(extracted, cleanOpts, aiIndex);
             aiIndex = syncOptIndex(finalAns, aiIndex);
-            // Independent 2-pass self-verification on live MC/TrueFalse/Pronunciation/Stress/Error-ID questions
+            // Blind Pass 2 + Pass 3 Tie-Breaker Judge on MC/TrueFalse/Pronunciation/Stress/Error-ID questions
             if (shouldDoubleCheck && cleanOpts.length >= 2 && finalAns) {
-                const vPrompt = `${prompt}\n\nINDEPENDENT VERIFICATION: A candidate answer is index=${aiIndex}, answer="${finalAns}" (reasoning: "${aiReason.slice(0, 180)}").\nRe-solve this question completely from scratch! Check for traps: IPA pronunciation, primary stress, NOT/EXCEPT/OPPOSITE vs CLOSEST, tense/agreement, audio/image details. If the candidate answer has ANY flaw, output the corrected JSON; if 100% verified, confirm it in JSON.`;
+                const vPrompt = `${prompt}\n\nINDEPENDENT VERIFICATION: Solve this question completely from scratch without assumptions! Re-check every option for traps: IPA pronunciation, primary stress, NOT/EXCEPT/OPPOSITE vs CLOSEST, tense/agreement, audio/image details. Return raw JSON.`;
                 const vRaw = await callAiRaw(vPrompt, inlineParts, imageDataUrls);
                 const vp = vRaw ? extractJsonPayload(vRaw) : null;
                 if (vp) {
@@ -2204,11 +2648,28 @@
                     const vRawAns = Array.isArray(vp.answer) ? JSON.stringify(vp.answer) : String(vp.answer || '').trim();
                     if (vRawAns || hasVIdx) {
                         const vResolved = resolveOptionAnswer(vRawAns || (hasVIdx ? cleanOpts[vp.index] : finalAns), cleanOpts, hasVIdx ? vp.index : null);
-                        if (vResolved) {
+                        const vIdx = syncOptIndex(vResolved, hasVIdx ? vp.index : aiIndex);
+                        const vReason = typeof vp.reason === 'string' ? vp.reason.trim() : '';
+                        const sameChoice = (vResolved.toLowerCase() === finalAns.toLowerCase()) || (aiIndex !== null && vIdx !== null && aiIndex === vIdx);
+                        if (!sameChoice && canTieBreak) {
+                            const jPrompt = `${prompt}\n\nTIE-BREAKER JUDGE: Two independent experts disagreed on this IOE question.\n- Expert A chose index=${aiIndex}, answer="${finalAns}" (reasoning: "${aiReason.slice(0, 220)}")\n- Expert B chose index=${vIdx}, answer="${vResolved}" (reasoning: "${vReason.slice(0, 220)}")\nCarefully verify EVERY rule (IPA, word stress, grammar, collocation, audio/image evidence) and determine which answer is 100% correct. Return ONLY raw JSON with the winning "index" and "answer".`;
+                            const jRaw = await callAiRaw(jPrompt, inlineParts, imageDataUrls);
+                            const jp = jRaw ? extractJsonPayload(jRaw) : null;
+                            if (jp) {
+                                const hasJIdx = (typeof jp.index === 'number' && Number.isInteger(jp.index) && jp.index >= 0 && jp.index < cleanOpts.length);
+                                const jRawAns = Array.isArray(jp.answer) ? JSON.stringify(jp.answer) : String(jp.answer || '').trim();
+                                const jResolved = resolveOptionAnswer(jRawAns || (hasJIdx ? cleanOpts[jp.index] : vResolved), cleanOpts, hasJIdx ? jp.index : null);
+                                if (jResolved) {
+                                    finalAns = jResolved;
+                                    aiIndex = syncOptIndex(finalAns, hasJIdx ? jp.index : vIdx);
+                                }
+                                if (typeof jp.reason === 'string' && jp.reason.trim()) aiReason = jp.reason.trim();
+                            }
+                        } else if (!sameChoice && vResolved) {
                             finalAns = vResolved;
-                            aiIndex = syncOptIndex(finalAns, hasVIdx ? vp.index : aiIndex);
+                            aiIndex = vIdx;
+                            if (vReason) aiReason = vReason;
                         }
-                        if (typeof vp.reason === 'string' && vp.reason.trim()) aiReason = vp.reason.trim();
                     }
                 }
             }
@@ -2290,19 +2751,36 @@
 
     function matchClozeOption(word, options) {
         if (!word) return '';
-        const clean = String(word).trim();
+        const clean = decodeHtmlEntities(String(word)).trim();
         if (!Array.isArray(options) || options.length === 0) return clean;
         const cleanOpts = cleanOptionList(options);
-        // Letter A/B/C/D
+        const normOpt = (s) => decodeHtmlEntities(String(s || '')).replace(/\s+/g, ' ').trim().toLowerCase();
+        const normNoDot = (s) => normOpt(s).replace(/[.!?;:,]+$/, '').trim();
+        // 1. Exact option match BEFORE letter mapping (protects article "a"!)
+        const stripped = stripOptionPrefix(clean);
+        const exact = cleanOpts.find(o => normOpt(o) === normOpt(stripped));
+        if (exact) return exact;
+        const noDot = normNoDot(stripped);
+        if (noDot) {
+            const dotHit = cleanOpts.find(o => normNoDot(o) === noDot);
+            if (dotHit) return dotHit;
+        }
+        // 2. Single letter A/B/C/D
         if (/^[A-Da-d]\.?$/.test(clean)) {
             const idx = clean[0].toUpperCase().charCodeAt(0) - 65;
             if (cleanOpts[idx]) return cleanOpts[idx];
         }
-        const stripped = stripOptionPrefix(clean);
-        const exact = cleanOpts.find(o => o.toLowerCase() === stripped.toLowerCase());
-        if (exact) return exact;
-        const wb = cleanOpts.find(o => stripped.toLowerCase().includes(o.toLowerCase()) || o.toLowerCase().includes(stripped.toLowerCase()));
-        return wb || stripped;
+        // 3. Word-boundary match only (NEVER unanchored .includes() like "in" -> "into")
+        const escRx = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        if (stripped.length >= 2) {
+            const wbHits = cleanOpts.filter(o => {
+                const ol = normOpt(o);
+                if (ol.length < 2) return false;
+                return new RegExp(`(?:^|\\b)${escRx(ol)}(?:\\b|$)`, 'i').test(normOpt(stripped));
+            });
+            if (wbHits.length === 1) return wbHits[0];
+        }
+        return stripped;
     }
 
     async function solveClozeWithAi(passageText, rows = []) {
@@ -2386,6 +2864,7 @@
     async function solveClozePassage(passageText, rows = []) {
         if (!checkLicensed()) return null;
         if (!passageText) return null;
+        passageText = decodeHtmlEntities(String(passageText));
         const normPassage = passageText.toLowerCase();
 
         const passageSnippet = normPassage.replace(/<[^>]+>/g, ' ').replace(/[^a-z0-9]/g, '').slice(0, 28);
@@ -2438,22 +2917,39 @@
             }
         }
 
-        // 2. Tier 1: Verified bank (require >= 2 distinct keywords to avoid false triggers)
+        // 2. Tier 1: Verified bank (require >= 2 distinct keywords AND every matched word must exist in row.options when choices are provided)
         for (const entry of CLOZE_KNOWLEDGE_BANK) {
             const matches = entry.keywords.filter(k => normPassage.includes(k.toLowerCase()));
             if (matches.length >= 2) {
                 const sourceDict = entry.words || {};
-                if (!IOE.state.clozeAnswers) IOE.state.clozeAnswers = {};
-                Object.assign(IOE.state.clozeAnswers, sourceDict);
-
+                const candidateOut = {};
+                let bankMismatch = false;
                 if (rows.length === 0) {
-                    Object.assign(outAnswers, sourceDict);
+                    Object.assign(candidateOut, sourceDict);
                 } else {
                     for (const r of rows) {
                         const idxStr = String(r.index || r.rowNumber);
-                        if (sourceDict[idxStr]) outAnswers[idxStr] = sourceDict[idxStr];
+                        if (!sourceDict[idxStr]) continue;
+                        if (Array.isArray(r.options) && r.options.length > 0) {
+                            const cleanRowOpts = cleanOptionList(r.options);
+                            const bankW = String(sourceDict[idxStr]).trim().toLowerCase();
+                            const matchedRowOpt = cleanRowOpts.find(o => o.toLowerCase() === bankW);
+                            if (matchedRowOpt) {
+                                candidateOut[idxStr] = matchedRowOpt;
+                            } else {
+                                bankMismatch = true;
+                                break;
+                            }
+                        } else {
+                            candidateOut[idxStr] = sourceDict[idxStr];
+                        }
                     }
                 }
+                if (bankMismatch) continue;
+
+                Object.assign(outAnswers, candidateOut);
+                if (!IOE.state.clozeAnswers) IOE.state.clozeAnswers = {};
+                Object.assign(IOE.state.clozeAnswers, candidateOut);
 
                 const validEntries = Object.entries(outAnswers)
                     .filter(([, v]) => isValidClozeWord(v))
@@ -2534,10 +3030,10 @@
     }
 
     /* ================= 5. SOLVE ORCHESTRATOR ================= */
-    const GENERIC_PROMPT_RX = /^(choose the (best|correct) (answer|option|word|sentence)|fill in the blank|listen and (choose|answer|tick|write)|read and (choose|answer)|true or false|rearrange|reorder|arrange the words|match the pairs|complete the (word|sentence))$/i;
+    const GENERIC_PROMPT_RX = /^(choose the (best|correct|right|suitable|incorrect|wrong) (answer|option|word|sentence|picture|letter|part|phrase)|choose (the )?(word|one) whose (underlined|italic|bold) part (is )?pronounced differently.*|choose (the )?(word|one) (with a |that has a )?different stress.*|choose the odd one out.*|odd one out.*|find the (mistake|error|incorrect|different|word).*|fill in the blank.*|listen and (choose|answer|tick|write|complete|circle|match|number|select).*|read and (choose|answer|tick|complete|decide|select).*|look (at the picture )?and (choose|answer|write|complete|read|match).*|true or false.*|decide (whether|if).*true or false.*|rearrange.*|reorder.*|arrange the words.*|put the words in (the )?correct order.*|match the pairs.*|complete the (word|sentence|dialogue|passage).*|select the (best|correct) (answer|option|word).*)$/i;
 
     function tokenizeForBag(s) {
-        return String(s || '').toLowerCase()
+        return decodeHtmlEntities(String(s || '')).toLowerCase()
             .replace(/[\u2018\u2019`]/g, "'")
             .replace(/[^a-z0-9'\s]/g, ' ')
             .split(/\s+/)
@@ -2563,35 +3059,58 @@
             return null;
         }
         if (!qText && !qId) return null;
+        qText = decodeHtmlEntities(String(qText || '')).trim();
 
-        // Tier 0: Lookup in packet/RAM ground truth (ID -> exact stem -> safe substring -> reorder word-bag)
+        // Tier 0: Lookup in packet/RAM ground truth (ID -> exact non-generic stem -> strict high-overlap substring -> reorder word-bag)
         let tier0Ans = null;
+        let tier0MatchedById = false;
         if (qId && IOE.state.correctAnswers.has(String(qId))) {
             tier0Ans = IOE.state.correctAnswers.get(String(qId));
+            tier0MatchedById = true;
         } else if (taskHint === 'reorder' && Array.isArray(options) && options.length >= 2) {
             tier0Ans = findTier0ReorderMatch(options);
         }
         if (!tier0Ans && qText) {
             const normStem = normalizeKeyStr(qText);
-            if (IOE.state.correctAnswers.has(normStem)) {
-                tier0Ans = IOE.state.correctAnswers.get(normStem);
-            } else if (normStem.length >= 16 && !GENERIC_PROMPT_RX.test(normStem)) {
-                for (const [k, v] of IOE.state.correctAnswers.entries()) {
-                    if (k.length >= 16 && !GENERIC_PROMPT_RX.test(k) && (normStem.includes(k) || k.includes(normStem))) {
-                        tier0Ans = v;
-                        break;
+            if (!GENERIC_PROMPT_RX.test(normStem)) {
+                if (IOE.state.correctAnswers.has(normStem)) {
+                    tier0Ans = IOE.state.correctAnswers.get(normStem);
+                } else if (normStem.length >= 16) {
+                    for (const [k, v] of IOE.state.correctAnswers.entries()) {
+                        if (k.length >= 16 && !GENERIC_PROMPT_RX.test(k) && (normStem.includes(k) || k.includes(normStem))) {
+                            const ratio = Math.min(k.length, normStem.length) / Math.max(k.length, normStem.length);
+                            if (ratio >= 0.78) {
+                                tier0Ans = v;
+                                break;
+                            }
+                        }
                     }
                 }
             }
         }
 
+        // Anti-poisoning validation for stem-matched Tier 0 hits on MCQ
+        if (tier0Ans && !tier0MatchedById && Array.isArray(options) && options.length >= 2 &&
+            taskHint !== 'reorder' && taskHint !== 'pairs' && taskHint !== 'multiblank') {
+            const rawT0 = String(tier0Ans).trim();
+            const cleanOptsT0 = cleanOptionList(options);
+            const normT0 = (s) => decodeHtmlEntities(String(s || '')).replace(/\[([^\]]+)\]/g, '$1').replace(/[.!?;:,]+$/, '').replace(/\s+/g, ' ').trim().toLowerCase();
+            // Reject bare letter A/B/C/D or index digit on stem match (options may be shuffled!)
+            const isBareLetterOrIdx = /^[A-Da-d0-3]\.?$/.test(rawT0) && !cleanOptsT0.some(o => normT0(o) === normT0(rawT0));
+            const resolvedT0 = resolveOptionAnswer(rawT0, cleanOptsT0);
+            const inOpts = cleanOptsT0.some(o => normT0(o) === normT0(resolvedT0));
+            if (isBareLetterOrIdx || !inOpts) {
+                tier0Ans = null;
+            }
+        }
+
         if (tier0Ans && !isAnswerWrong(qId, tier0Ans)) {
-            let resolved = (taskHint === 'reorder' || taskHint === 'multiblank') ? String(tier0Ans).trim() : resolveOptionAnswer(tier0Ans, options);
+            let resolved = (taskHint === 'reorder' || taskHint === 'multiblank') ? decodeHtmlEntities(String(tier0Ans)).trim() : resolveOptionAnswer(tier0Ans, options);
             let blanks = null;
             if (taskHint === 'multiblank' && Array.isArray(mediaOpts?.blankLengths) && mediaOpts.blankLengths.length > 0) {
                 blanks = alignMultiBlanks(qText, splitMultiBlankString(resolved, mediaOpts.blankLengths.length), mediaOpts.blankLengths);
                 resolved = blanks.join('|');
-            } else if (taskHint === 'blank' && mediaOpts?.maxInput > 0) {
+            } else if (taskHint === 'blank' && mediaOpts?.maxInput > 0 && mediaOpts.maxInput < 18) {
                 resolved = extractMissingLetters(qText, resolved, mediaOpts.maxInput, resolved);
             }
             const thinking = generate0msThinking(qText, resolved, 'Tier 0 (Key Gốc)');
@@ -2751,14 +3270,15 @@
         }
 
         if (strAns) {
-            const ansClean = strAns.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+            const ansClean = decodeHtmlEntities(strAns.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
             if (!isPlaceholderAns(ansClean)) {
                 if (id !== undefined && id !== null && String(id) !== '') {
                     IOE.state.correctAnswers.set(String(id), ansClean);
                     hit = true;
                 }
-                if (contentClean.length >= 4) {
-                    IOE.state.correctAnswers.set(normalizeKeyStr(contentClean), ansClean);
+                const normCont = normalizeKeyStr(decodeHtmlEntities(contentClean));
+                if (contentClean.length >= 4 && !GENERIC_PROMPT_RX.test(normCont)) {
+                    IOE.state.correctAnswers.set(normCont, ansClean);
                     hit = true;
                 }
             }
@@ -3023,12 +3543,19 @@
         parsePacket,
         testAiKey,
         generate0msThinking,
+        decodeHtmlEntities,
         preserveEmphasisText,
         annotateBlanksWithLengths,
         inferMimeFromUrl,
+        inspectMediaMagicBytes,
+        fetchMediaBase64,
         extractMissingLetters,
         alignMultiBlanks,
         splitMultiBlankString,
+        matchClozeOption,
+        solveDeterministicPronunciation,
+        classifyEdPronunciation,
+        classifyEsPronunciation,
         findTier0ReorderMatch,
         recordAdaptiveMistake,
         isAnswerWrong,
@@ -3048,8 +3575,17 @@
         return !!IOE.license?.verifySeal?.('93e7d590b85d867a');
     }
 
+    function decodeHtml(s) {
+        if (IOE.question?.decodeHtmlEntities) return IOE.question.decodeHtmlEntities(s);
+        return String(s || '')
+            .replace(/&nbsp;/gi, ' ')
+            .replace(/&amp;/gi, '&')
+            .replace(/&apos;|&#0*39;|&#x0*27;|&rsquo;|&lsquo;/gi, "'")
+            .replace(/&quot;|&ldquo;|&rdquo;/gi, '"');
+    }
+
     function stripOptPrefix(s, allowBareA = false) {
-        let out = String(s || '').replace(/^[A-D]\s*[.:)\]]\s*/, '');
+        let out = decodeHtml(s).replace(/^[A-D]\s*[.:)\]]\s*/, '');
         if (allowBareA) out = out.replace(/^[A-D]\s+/, '');
         return out.replace(/\[([^\]]+)\]/g, '$1').trim();
     }
@@ -3173,7 +3709,7 @@
 
     function getNodeText(node) {
         const raw = getNodeRawText(node);
-        return raw ? raw.replace(/<[^>]+>/g, '').trim() : '';
+        return raw ? decodeHtml(raw.replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim() : '';
     }
 
     function getNodeWorldPos(node) {
@@ -3241,6 +3777,27 @@
             }
             const ch = (typeof node.getChildren === 'function' ? node.getChildren() : node.children) || [];
             for (const c of ch) extractSceneSpriteClues(c, maxDepth, curDepth + 1, out);
+        } catch (e) {}
+        return out;
+    }
+
+    function extractSceneRemoteImageUrls(node, maxDepth = 16, curDepth = 0, out = []) {
+        if (!node || curDepth > maxDepth || !canTraverseNode(node)) return out;
+        try {
+            if (isSelfOpaque(node)) {
+                const cc = win.cc;
+                const sp = (typeof node.getComponent === 'function' && cc?.Sprite) ? node.getComponent(cc.Sprite) : null;
+                const sf = sp?.spriteFrame || sp?._spriteFrame || node._spriteFrame || null;
+                const tex = sf?._texture || sf?.texture || null;
+                const candUrl = String(tex?.url || tex?._nativeUrl || tex?.image?.src || sf?._nativeUrl || '').trim();
+                if (/^https?:\/\/.+\.(png|jpe?g|gif|webp)(\?|$)/i.test(candUrl) &&
+                    !/(bg|background|btn|button|panel|frame|border|icon|bar|box|popup|dialog|mask|cloud|star|coin|heart|sound|audio|avatar|logo|arrow|ui_|ic_)/i.test(candUrl) &&
+                    !out.includes(candUrl)) {
+                    out.push(candUrl);
+                }
+            }
+            const ch = (typeof node.getChildren === 'function' ? node.getChildren() : node.children) || [];
+            for (const c of ch) extractSceneRemoteImageUrls(c, maxDepth, curDepth + 1, out);
         } catch (e) {}
         return out;
     }
@@ -3426,29 +3983,28 @@
     function matchCocosButton(buttons, ansStr) {
         if (!Array.isArray(buttons) || !buttons.length || !ansStr) return null;
         const hasPairedBare = buttons.length >= 2 &&
-            buttons.some(b => /^A\s+\S/.test(String(b?.text || '').trim())) &&
-            buttons.some(b => /^B\s+\S/.test(String(b?.text || '').trim()));
-        const cleanAns = stripOptPrefix(ansStr, false).toLowerCase();
-        const ansUpper = String(ansStr).trim().toUpperCase();
+            buttons.some(b => /^A\s+\S/.test(decodeHtml(b?.text || '').trim())) &&
+            buttons.some(b => /^B\s+\S/.test(decodeHtml(b?.text || '').trim()));
+        const cleanAns = stripOptPrefix(ansStr, false).replace(/\s+/g, ' ').trim().toLowerCase();
+        const noDotAns = cleanAns.replace(/[.!?;:,]+$/, '').trim();
+        const ansUpper = decodeHtml(ansStr).trim().toUpperCase();
 
         // 1. Exact clean text equality
-        let match = buttons.find(b => stripOptPrefix(b.text, hasPairedBare).toLowerCase() === cleanAns);
+        let match = buttons.find(b => stripOptPrefix(b.text, hasPairedBare).replace(/\s+/g, ' ').trim().toLowerCase() === cleanAns);
         if (match) return match;
 
-        // 2. Word-boundary exact match (only length >= 2 to prevent single-char "a" matching "apple")
-        if (cleanAns.length >= 2) {
-            const esc = cleanAns.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-            const rx = new RegExp(`(^|\\s)${esc}(\\s|$)`, 'i');
-            match = buttons.find(b => rx.test(stripOptPrefix(b.text, hasPairedBare)));
+        // 2. Trailing-punctuation-tolerant exact equality ("went." === "went")
+        if (noDotAns) {
+            match = buttons.find(b => stripOptPrefix(b.text, hasPairedBare).replace(/\s+/g, ' ').trim().toLowerCase().replace(/[.!?;:,]+$/, '').trim() === noDotAns);
             if (match) return match;
         }
 
-        // 3. Explicit single option letter A/B/C/D -> prefix match or sorted index
+        // 3. Explicit single option letter A/B/C/D -> prefix match or index
         const mLet = /^([A-D])\.?$/.exec(ansUpper);
         if (mLet) {
             const letCh = mLet[1];
             match = buttons.find(b => {
-                const up = b.text.trim().toUpperCase();
+                const up = decodeHtml(b.text).trim().toUpperCase();
                 return up === letCh || up.startsWith(letCh + '.') || up.startsWith(letCh + ')') || up.startsWith(letCh + ':') || up.startsWith(letCh + ' ');
             });
             if (match) return match;
@@ -3456,13 +4012,12 @@
             if (buttons[idx]) return buttons[idx];
         }
 
-        // 4. Safe substring match for >= 3 chars
-        if (cleanAns.length >= 3) {
-            match = buttons.find(b => {
-                const bt = stripOptPrefix(b.text, hasPairedBare).toLowerCase();
-                return bt.length >= 3 && (bt.includes(cleanAns) || cleanAns.includes(bt));
-            });
-            if (match) return match;
+        // 4. Word-boundary exact match ONLY (length >= 2; NEVER unanchored .includes() like "the" -> "there"!)
+        if (noDotAns.length >= 2) {
+            const esc = noDotAns.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const rx = new RegExp(`(?:^|\\b)${esc}(?:\\b|$)`, 'i');
+            const hits = buttons.filter(b => rx.test(stripOptPrefix(b.text, hasPairedBare)));
+            if (hits.length === 1) return hits[0];
         }
         return null;
     }
@@ -3478,7 +4033,7 @@
         if (allTexts.length === 0 && !clozeComp) return false;
 
         let passageObj = clozeComp?.txtQuestion
-            ? { text: ((typeof clozeComp.questData === 'string' && clozeComp.questData.trim()) ? clozeComp.questData : getNodeText(clozeComp.txtQuestion.node || clozeComp.txtQuestion)).replace(/<[^>]+>/g, '').trim() }
+            ? { text: decodeHtml(((typeof clozeComp.questData === 'string' && clozeComp.questData.trim()) ? clozeComp.questData : getNodeText(clozeComp.txtQuestion.node || clozeComp.txtQuestion)).replace(/<[^>]+>/g, '')).trim() }
             : allTexts.find(t => t.text.length > 50 && (/\(\s*\d+\s*\)|_{3,}|\.{3,}/i.test(t.text)));
         if (!passageObj) passageObj = allTexts.find(t => t.text.length > 85 && t.worldY > H * 0.42);
         if (!passageObj || !passageObj.text) return false;
@@ -3959,7 +4514,10 @@
                 if (!rNode || !canTraverseNode(rNode)) continue;
                 const eb = findComp(rNode, cc?.EditBox, 'cc.EditBox') || (typeof rNode.maxLength === 'number' ? rNode : null);
                 if (!eb) continue;
-                boxes.push({ node: rNode, eb, maxLen: Number(eb.maxLength || 0) });
+                const rawMax = Number(eb.maxLength || 0);
+                // Cocos EditBox uses -1 or >= 18 (often 20/30) for unrestricted free-word blanks; only 1..17 is fixed char length
+                const maxLen = (rawMax > 0 && rawMax < 18) ? rawMax : 0;
+                boxes.push({ node: rNode, eb, maxLen });
             }
             if (boxes.length === 0) return false;
 
@@ -3983,17 +4541,6 @@
             if (!qPrompt) return false;
 
             const blankLengths = boxes.map(b => b.maxLen);
-            const qId = qModel?.questionId ?? null;
-            const qKey = String(qId || `ddv:${qPrompt.slice(0, 96)}#${blankLengths.join(',')}`);
-            const cooldownMs = IOE.featureConfigs?.questionMode === 'turbo' ? 700 : 2200;
-            if (!forceRun && IOE.state.lastAnsweredQuestKey === qKey && (Date.now() - (IOE.state.lastAnsweredAt || 0)) < cooldownMs) {
-                return false;
-            }
-            if (IOE.state.currentQuestKey !== qKey) {
-                IOE.state.currentQuestKey = qKey;
-                IOE.state.questStartedAt = Date.now();
-            }
-
             const isAudioUrlStr = (s) => /\.(mp3|wav|ogg|m4a)(\?|$)/i.test(String(s || '').trim());
             const isImgUrlStr = (s) => /\.(png|jpe?g|gif|webp)(\?|$)/i.test(String(s || '').trim());
             const qModelHasAudio = !!(descPart?.hasAudio || contPart?.hasAudio || isAudioUrlStr(descPart?.content) || isAudioUrlStr(contPart?.content) || qModel?.sound || qModel?.audioUrl);
@@ -4007,12 +4554,26 @@
             if (!audioUrl && /(listen|nghe|audio|sound|recording)/i.test(qPrompt) && IOE.state.lastMediaAudioUrl && (Date.now() - (IOE.state.lastMediaAudioAt || 0) < 25000)) {
                 audioUrl = IOE.state.lastMediaAudioUrl;
             }
-            const imageUrl = String(
+            let imageUrl = String(
                 ((descPart?.hasImage || isImgUrlStr(descPart?.content)) && descPart.content) ||
                 ((contPart?.hasImage || isImgUrlStr(contPart?.content)) && contPart.content) ||
                 qModel?.imageUrl ||
                 ((!qModel || qModelHasImage) ? (textComp?.imageUrl || '') : '')
             ).trim();
+            if (!imageUrl && (!qModel || qModelHasImage)) {
+                imageUrl = extractSceneRemoteImageUrls(scene)[0] || '';
+            }
+
+            const qId = qModel?.questionId ?? null;
+            const qKey = String(qId || `ddv:${qPrompt.slice(0, 84)}#${blankLengths.join(',')}|${audioUrl.slice(-28)}|${imageUrl.slice(-28)}`);
+            const cooldownMs = IOE.featureConfigs?.questionMode === 'turbo' ? 700 : 2200;
+            if (!forceRun && IOE.state.lastAnsweredQuestKey === qKey && (Date.now() - (IOE.state.lastAnsweredAt || 0)) < cooldownMs) {
+                return false;
+            }
+            if (IOE.state.currentQuestKey !== qKey) {
+                IOE.state.currentQuestKey = qKey;
+                IOE.state.questStartedAt = Date.now();
+            }
 
             ddvRef = dienDoanVanComp;
             ddvRef._yanzBusy = true;
@@ -4038,9 +4599,9 @@
                     : String(meta.answer).split('|').map(s => s.trim()));
 
             if (vals.length !== boxes.length) return false;
-            const badBlank = boxes.findIndex((b, i) => b.maxLen > 0 && String(vals[i] || '').length !== b.maxLen);
+            const badBlank = boxes.findIndex((b, i) => !String(vals[i] || '').trim() || (b.maxLen > 0 && String(vals[i] || '').length !== b.maxLen));
             if (badBlank >= 0) {
-                IOE.toast(`⚠️ Ô trống #${badBlank + 1} cần ${boxes[badBlank].maxLen} ký tự (nhận "${vals[badBlank] || ''}") — tạm dừng nộp!`, 2200);
+                IOE.toast(`⚠️ Ô trống #${badBlank + 1} cần ${boxes[badBlank].maxLen || 'từ hợp lệ'} ký tự (nhận "${vals[badBlank] || ''}") — tạm dừng nộp!`, 2200);
                 return false;
             }
 
@@ -4227,6 +4788,7 @@
             const usedWords = new WeakSet();
 
             // Tier 0: exact URL/content match between data.game.ans[slotIdx] and listText[j].dataAnswer
+            const matchedSlots = new Set();
             for (let i = 0; i < slots.length; i++) {
                 const targetUrl = normUrl(imgAnsList[i]?.ans || imgAnsList[i]?.content || '');
                 if (!targetUrl) continue;
@@ -4238,7 +4800,48 @@
                 });
                 if (wNode) {
                     usedWords.add(wNode);
+                    matchedSlots.add(i);
                     pairs.push([wNode, slots[i]]);
+                }
+            }
+
+            // Tier 2 AI Vision fallback if any image slot was not matched via Tier 0 RAM URLs
+            if (pairs.length < slots.length) {
+                const slotImgUrls = slots.map((sNode, i) => {
+                    const direct = String(imgAnsList[i]?.ans || imgAnsList[i]?.content || '').trim();
+                    if (/^https?:\/\//i.test(direct)) return direct;
+                    return extractSceneRemoteImageUrls(sNode, 6)[0] || '';
+                });
+                for (let i = 0; i < slots.length; i++) {
+                    if (matchedSlots.has(i)) continue;
+                    const remWords = fsComp.listText.filter(w => w && !usedWords.has(w)).map(w => ({
+                        node: w,
+                        text: decodeHtml(String(w.dataAnswer?.content?.content || w.dataAnswer?.content || getNodeText(w) || '')).trim()
+                    })).filter(x => x.text);
+                    if (remWords.length === 1) {
+                        usedWords.add(remWords[0].node);
+                        matchedSlots.add(i);
+                        pairs.push([remWords[0].node, slots[i]]);
+                        continue;
+                    }
+                    if (!slotImgUrls[i] || remWords.length < 2) continue;
+                    const vMeta = await IOE.question?.solveQuestion(
+                        null,
+                        'Look at the picture carefully and choose the exact matching word/phrase:',
+                        remWords.map(x => x.text),
+                        '',
+                        { imageUrl: slotImgUrls[i] }
+                    );
+                    if (vMeta?.answer) {
+                        const hit = (typeof vMeta.index === 'number' && remWords[vMeta.index])
+                            ? remWords[vMeta.index]
+                            : matchCocosButton(remWords, vMeta.answer);
+                        if (hit) {
+                            usedWords.add(hit.node);
+                            matchedSlots.add(i);
+                            pairs.push([hit.node, slots[i]]);
+                        }
+                    }
                 }
             }
 
@@ -4300,17 +4903,28 @@
             }
 
             const fmtEmph = IOE.question?.preserveEmphasisText || ((s) => String(s || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+            const isUrlStrTT = (s) => /^https?:\/\//i.test(String(s || '').trim());
+            const isAudioUrlTT = (s) => /\.(mp3|wav|ogg|m4a)(\?|$)/i.test(String(s || '').trim());
+            const isImgUrlTT = (s) => /\.(png|jpe?g|gif|webp)(\?|$)/i.test(String(s || '').trim());
             const desc = q.Description || null;
             let audioUrl = '';
             let imageUrl = '';
             let passage = '';
             if (desc) {
-                if (desc.type === 1 && desc.content) imageUrl = String(desc.content).trim();
-                else if (desc.type === 2 && desc.content) audioUrl = String(desc.content).replace(/\.MP3$/i, '.mp3').trim();
+                if ((desc.type === 1 || isImgUrlTT(desc.content)) && desc.content) imageUrl = String(desc.content).trim();
+                else if ((desc.type === 2 || isAudioUrlTT(desc.content)) && desc.content) audioUrl = String(desc.content).replace(/\.MP3$/i, '.mp3').trim();
                 else if (desc.type === 4 && desc.content) passage = fmtEmph(desc.content);
             }
+            if (q.content) {
+                if (!imageUrl && (q.content.type === 1 || isImgUrlTT(q.content.content)) && q.content.content) {
+                    imageUrl = String(q.content.content).trim();
+                } else if (!audioUrl && (q.content.type === 2 || isAudioUrlTT(q.content.content)) && q.content.content) {
+                    audioUrl = String(q.content.content).replace(/\.MP3$/i, '.mp3').trim();
+                }
+            }
             if (!passage && ttComp.txtQDV?.string) passage = fmtEmph(ttComp.txtQDV.string);
-            const rawStem = fmtEmph(q.content?.content || ttComp.txtQ?.string || '');
+            const rawContStr = (q.content?.content && !isUrlStrTT(q.content.content)) ? q.content.content : '';
+            const rawStem = fmtEmph(rawContStr || ttComp.txtQ?.string || '');
             const qPrompt = passage ? `[Passage]: ${passage}\nQuestion: ${rawStem}` : rawStem;
 
             const totalQ = qList.length || IOE.state?.totalExamQuestions || 10;
@@ -4324,10 +4938,33 @@
             // 1. Multiple Choice (nABCD / type 10)
             if (ttComp.nABCD?.active) {
                 const rawAns = Array.isArray(q.ans) ? q.ans : [];
-                const optObjs = rawAns.map((a, idx) => {
-                    const raw = String(a?.content || ttComp.arrTxtABCD?.[idx]?.string || '').trim();
-                    return { idx, raw, text: stripOptPrefix(raw.replace(/<[^>]+>/g, '').trim()), btnNode: ttComp.arrBtnABCD?.[idx] || null };
-                }).filter(o => o.text);
+                const btnArr = Array.isArray(ttComp.arrBtnABCD) ? ttComp.arrBtnABCD : [];
+                const txtArr = Array.isArray(ttComp.arrTxtABCD) ? ttComp.arrTxtABCD : [];
+                const slotCount = Math.max(rawAns.length, btnArr.length);
+                const optionImageUrls = [];
+                const optObjs = [];
+                for (let idx = 0; idx < slotCount; idx++) {
+                    const bNode = btnArr[idx] || null;
+                    if (bNode && bNode.active === false) continue;
+                    // Prefer live button value/label first (in case arrBtnABCD was shuffled relative to q.ans!)
+                    const liveVal = String(bNode?.value || txtArr[idx]?.string || '').trim();
+                    let matchedRaw = rawAns[idx] || null;
+                    if (liveVal && rawAns.length > 0) {
+                        const livePlain = decodeHtml(liveVal.replace(/<[^>]+>/g, '')).trim().toLowerCase();
+                        const byPlain = rawAns.find(a => decodeHtml(String(a?.content || '').replace(/<[^>]+>/g, '')).trim().toLowerCase() === livePlain);
+                        if (byPlain) matchedRaw = byPlain;
+                    }
+                    const raw = String(matchedRaw?.content || liveVal || '').trim();
+                    if (!raw) continue;
+                    const isImgOpt = (matchedRaw?.type === 1) || isImgUrlTT(raw);
+                    if (isImgOpt && isUrlStrTT(raw)) {
+                        optionImageUrls[optObjs.length] = raw;
+                        optObjs.push({ idx: optObjs.length, raw, text: `[Image: ${raw.split('/').pop()}]`, btnNode: bNode });
+                    } else {
+                        const plain = stripOptPrefix(decodeHtml(raw.replace(/<[^>]+>/g, '')).trim());
+                        if (plain) optObjs.push({ idx: optObjs.length, raw, text: plain, btnNode: bNode });
+                    }
+                }
                 if (optObjs.length < 2) return false;
 
                 const meta = await IOE.question?.solveQuestion(
@@ -4335,11 +4972,18 @@
                     qPrompt || 'Choose the best answer',
                     optObjs.map(o => o.text),
                     '',
-                    { audioUrl, imageUrl, displayOptions: optObjs.map(o => fmtEmph(o.raw) || o.text) }
+                    {
+                        audioUrl,
+                        imageUrl,
+                        optionImageUrls: optionImageUrls.filter(Boolean),
+                        displayOptions: optObjs.map(o => fmtEmph(o.raw) || o.text)
+                    }
                 );
                 if (!meta?.answer) return false;
 
-                let matched = matchCocosButton(optObjs, meta.answer);
+                let matched = (optionImageUrls.filter(Boolean).length > 0 && typeof meta.index === 'number' && optObjs[meta.index])
+                    ? optObjs[meta.index]
+                    : matchCocosButton(optObjs, meta.answer);
                 if (!matched && typeof meta.index === 'number' && optObjs[meta.index]) matched = optObjs[meta.index];
                 if (!matched) return false;
 
@@ -4371,7 +5015,10 @@
                     : arrEB.filter(eb => eb && (!eb.node || typeof eb.node.x !== 'number' || eb.node.x < 1000));
                 if (activeEbs.length === 0) return false;
 
-                const blankLengths = activeEbs.map((eb, i) => Number(dataFill[i]?.length || eb.maxLength || 0));
+                const blankLengths = activeEbs.map((eb, i) => {
+                    const rawL = Number(dataFill[i]?.length || eb.maxLength || 0);
+                    return (rawL > 0 && rawL < 18) ? rawL : 0;
+                });
                 const meta = await IOE.question?.solveQuestion(
                     qId,
                     qPrompt,
@@ -4388,9 +5035,9 @@
                         : String(meta.answer).split('|').map(s => s.trim()));
 
                 if (vals.length !== activeEbs.length) return false;
-                const badIdx = blankLengths.findIndex((len, i) => len > 0 && String(vals[i] || '').length !== len);
+                const badIdx = blankLengths.findIndex((len, i) => !String(vals[i] || '').trim() || (len > 0 && String(vals[i] || '').length !== len));
                 if (badIdx >= 0) {
-                    IOE.toast(`⚠️ [Thi Thử] Ô #${badIdx + 1} cần ${blankLengths[badIdx]} ký tự (nhận "${vals[badIdx] || ''}")!`, 2000);
+                    IOE.toast(`⚠️ [Thi Thử] Ô #${badIdx + 1} cần ${blankLengths[badIdx] || 'từ hợp lệ'} ký tự (nhận "${vals[badIdx] || ''}")!`, 2000);
                     return false;
                 }
 
@@ -4466,14 +5113,28 @@
                 return true;
             }
 
-            // 4. Yes/No panel if active
+            // 4. Yes/No panel if active (handles both text & sprite-only Yes/No buttons)
             if (ttComp.nYESNO?.active) {
                 const meta = await IOE.question?.solveQuestion(qId, qPrompt || 'True or False', ['True', 'False'], '', { audioUrl, imageUrl });
                 if (!meta?.answer) return false;
+                const wantTrue = /^(true|yes|đúng|1|t)$/i.test(String(meta.answer).trim());
                 const btns = findCocosClickables(ttComp.nYESNO);
-                const matched = matchCocosButton(btns, meta.answer);
+                let matched = matchCocosButton(btns, wantTrue ? 'True' : 'False');
+                if (!matched) {
+                    matched = btns.find(b => {
+                        const clues = `${b.name || ''} ${b.text || ''} ${extractSceneSpriteClues(b.node, 3).join(' ')}`.toLowerCase();
+                        return wantTrue
+                            ? /\b(true|yes|dung|right|btn_?true|btn_?yes|btn1)\b/.test(clues)
+                            : /\b(false|no|sai|wrong|btn_?false|btn_?no|btn0)\b/.test(clues);
+                    });
+                }
                 if (matched) {
                     await clickCocosNode(matched.node);
+                    IOE.state.lastAnsweredQuestKey = qKey;
+                    IOE.state.lastAnsweredAt = Date.now();
+                    return true;
+                } else if (typeof ttComp.onClickYesNo === 'function') {
+                    ttComp.onClickYesNo(null, wantTrue ? '1' : '0');
                     IOE.state.lastAnsweredQuestKey = qKey;
                     IOE.state.lastAnsweredAt = Date.now();
                     return true;
@@ -4514,26 +5175,34 @@
             }
 
             const fmtEmph = IOE.question?.preserveEmphasisText || ((s) => String(s || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
-            const qPrompt = fmtEmph(q.content?.content || getNodeText(uiComp.rtQuestion?.node || uiComp.rtQuestion) || '') || 'Listen and choose the correct answer';
+            const isUrlStrC3 = (s) => /^https?:\/\//i.test(String(s || '').trim());
+            const isAudioUrlC3 = (s) => /\.(mp3|wav|ogg|m4a)(\?|$)/i.test(String(s || '').trim());
+            const isImgUrlC3 = (s) => /\.(png|jpe?g|gif|webp)(\?|$)/i.test(String(s || '').trim());
+            const rawContC3 = (q.content?.content && !isUrlStrC3(q.content.content)) ? q.content.content : '';
+            const qPrompt = fmtEmph(rawContC3 || getNodeText(uiComp.rtQuestion?.node || uiComp.rtQuestion) || '') || 'Listen and choose the correct answer';
             const rawDesc = String(q.Description?.content || '').trim();
             let audioUrl = '';
             let imageUrl = '';
             if (rawDesc) {
-                if (/\.(mp3|wav|ogg|m4a)(\?|$)/i.test(rawDesc) || q.Description?.type === 2 || uiComp.isQuesAudio) {
+                if (isAudioUrlC3(rawDesc) || q.Description?.type === 2 || (uiComp.isQuesAudio && isUrlStrC3(rawDesc))) {
                     audioUrl = rawDesc.replace(/\.MP3$/i, '.mp3');
-                } else if (/\.(png|jpe?g|gif|webp)(\?|$)/i.test(rawDesc) || q.Description?.type === 1) {
+                } else if (isImgUrlC3(rawDesc) || q.Description?.type === 1) {
                     imageUrl = rawDesc;
                 }
+            }
+            if (q.content?.content) {
+                if (!audioUrl && (q.content.type === 2 || isAudioUrlC3(q.content.content))) audioUrl = String(q.content.content).replace(/\.MP3$/i, '.mp3').trim();
+                if (!imageUrl && (q.content.type === 1 || isImgUrlC3(q.content.content))) imageUrl = String(q.content.content).trim();
             }
 
             const optionImageUrls = [];
             const optObjs = ansArr.map((a, idx) => {
                 const raw = String(a?.content || '').trim();
-                if (/^https?:\/\/.+\.(png|jpe?g|gif|webp)(\?|$)/i.test(raw) || a?.type === 1) {
+                if (isImgUrlC3(raw) || a?.type === 1) {
                     optionImageUrls[idx] = raw;
                     return { idx, raw, text: `[Image: ${raw.split('/').pop()}]` };
                 }
-                return { idx, raw, text: stripOptPrefix(raw.replace(/<[^>]+>/g, '').trim()) };
+                return { idx, raw, text: stripOptPrefix(decodeHtml(raw.replace(/<[^>]+>/g, '')).trim()) };
             });
 
             uiRef = uiComp;
@@ -4544,7 +5213,12 @@
                 qPrompt,
                 optObjs.map(o => o.text),
                 '',
-                { audioUrl, imageUrl, optionImageUrls: optionImageUrls.filter(Boolean) }
+                {
+                    audioUrl,
+                    imageUrl,
+                    optionImageUrls: optionImageUrls.filter(Boolean),
+                    displayOptions: optObjs.map(o => fmtEmph(o.raw) || o.text)
+                }
             );
             if (!meta?.answer) return false;
 
@@ -4658,16 +5332,24 @@
                 }
             }
 
-            // Tier 2 Fallback (AI Batch Pair Matching if dataAnswer RAM not bound)
+            // Tier 2 Fallback (AI Batch Pair Matching if dataAnswer RAM not bound; supports text & image cards)
             if (pairsToClick.length === 0) {
+                const cardImgUrls = [];
                 const cardsWithText = cardNodes.map(n => {
                     const txt = (getNodeText(n) || extractCocosTexts(n, 3).map(t => t.text).join(' ')).trim();
-                    const spriteClue = !txt ? extractSceneSpriteClues(n, 4)[0] : '';
-                    return { node: n, text: txt || (spriteClue ? `[Image: ${spriteClue}]` : '') };
+                    const rawImg = String(n.dataAnswer?.ans || n.dataAnswer?.content?.content || n.dataAnswer?.content || '').trim();
+                    const imgUrl = /^https?:\/\/.+\.(png|jpe?g|gif|webp)(\?|$)/i.test(rawImg)
+                        ? rawImg
+                        : (!txt ? (extractSceneRemoteImageUrls(n, 5)[0] || '') : '');
+                    const spriteClue = (!txt && !imgUrl) ? extractSceneSpriteClues(n, 4)[0] : '';
+                    const label = txt || (imgUrl ? `[Image: ${imgUrl.split('/').pop()}]` : (spriteClue ? `[Image: ${spriteClue}]` : ''));
+                    if (label) cardImgUrls.push(imgUrl || '');
+                    return { node: n, text: label, imgUrl };
                 }).filter(c => c.text);
                 if (cardsWithText.length >= 2) {
                     const qPrompt = getNodeText(matchComp.txtQuestion?.node || matchComp.txtQuestion) || 'Match the exact pairs';
-                    const meta = await IOE.question?.solveQuestion(null, qPrompt, cardsWithText.map(c => c.text), 'pairs');
+                    const optImgs = cardImgUrls.some(Boolean) ? cardImgUrls : [];
+                    const meta = await IOE.question?.solveQuestion(null, qPrompt, cardsWithText.map(c => c.text), 'pairs', optImgs.length ? { optionImageUrls: optImgs } : null);
                     if (Array.isArray(meta?.pairs) && meta.pairs.length > 0 && typeof meta.pairs[0]?.[0] === 'number') {
                         for (const pair of meta.pairs) {
                             const cardA = cardsWithText[pair[0]];
@@ -4748,13 +5430,14 @@
             }
         }
 
-        const normReo = s => String(s || '').toLowerCase()
+        const normReo = s => decodeHtml(String(s || '')).toLowerCase()
             .replace(/[\u2018\u2019`]/g, "'")
             .replace(/[^a-z0-9\s']/g, ' ')
             .replace(/\s+/g, ' ')
             .trim();
 
-        const rawTarget = String(targetSentence || '').trim();
+        const rawTarget = decodeHtml(String(targetSentence || '')).trim();
+        const targetStartsUpper = /^[A-Z]/.test(rawTarget);
         const punctOnlyBlocks = [];
         const availableBlocks = [];
         for (const blk of wordBlocks) {
@@ -4770,17 +5453,34 @@
         let remaining = fullTarget;
         let missingInsertIdx = -1;
 
+        const pickBestCaseIdx = (indices) => {
+            if (indices.length <= 1) return indices[0] ?? -1;
+            const atStart = clickOrder.length === 0;
+            if (atStart && targetStartsUpper) {
+                const capIdx = indices.find(i => /^[A-Z]/.test(String(availableBlocks[i]?.text || '').trim()));
+                if (capIdx !== undefined) return capIdx;
+            } else if (!atStart) {
+                const lowIdx = indices.find(i => /^[a-z]/.test(String(availableBlocks[i]?.text || '').trim()));
+                if (lowIdx !== undefined) return lowIdx;
+            }
+            return indices[0];
+        };
+
         while (remaining.length > 0 && availableBlocks.length > 0) {
             remaining = remaining.trim();
-            let foundIdx = availableBlocks.findIndex(block => {
+            const exactHits = [];
+            availableBlocks.forEach((block, i) => {
                 const cb = normReo(block.text);
-                return cb && (remaining === cb || remaining.startsWith(cb + ' '));
+                if (cb && (remaining === cb || remaining.startsWith(cb + ' '))) exactHits.push(i);
             });
+            let foundIdx = pickBestCaseIdx(exactHits);
             if (foundIdx < 0) {
-                foundIdx = availableBlocks.findIndex(block => {
+                const prefixHits = [];
+                availableBlocks.forEach((block, i) => {
                     const cb = normReo(block.text);
-                    return cb && remaining.startsWith(cb);
+                    if (cb && remaining.startsWith(cb)) prefixHits.push(i);
                 });
+                foundIdx = pickBestCaseIdx(prefixHits);
             }
             if (foundIdx < 0) {
                 let bestPos = Infinity, bestIdx = -1, bestLen = 0;
@@ -5271,13 +5971,17 @@
                     return true;
                 }
                 if (nonChromeClickables.length > 0 && nonChromeClickables.length <= 3) {
-                    for (const c of nonChromeClickables) {
-                        const tl = c.text.toLowerCase();
-                        if (/^(ok|start|play|bắt đầu|chơi ngay|vào chơi|làm bài|tiếp tục|tiếp theo|câu tiếp|câu tiếp theo|next|continue)$/.test(tl)) {
-                            await clickCocosNode(c.node);
-                            IOE.toast('🚀 Tiếp tục màn Cocos2d!', 1100);
-                            await IOE.delay?.(700);
-                            return true;
+                    const hasOptNamedBtn = nonChromeClickables.some(c => /(opt|choice|ans|item|btn_?[a-d])/i.test(c.name || ''));
+                    const hasQuestionStem = nonChromeClickables.length >= 2 && /[?]|_{2,}|\b(what|when|where|which|who|why|how|choose|select|complete|listen)\b/i.test(modalTexts);
+                    if (!hasOptNamedBtn && !hasQuestionStem) {
+                        for (const c of nonChromeClickables) {
+                            const tl = c.text.toLowerCase();
+                            if (/^(ok|start|play|bắt đầu|chơi ngay|vào chơi|làm bài|tiếp tục|tiếp theo|câu tiếp|câu tiếp theo|next|continue)$/.test(tl)) {
+                                await clickCocosNode(c.node);
+                                IOE.toast('🚀 Tiếp tục màn Cocos2d!', 1100);
+                                await IOE.delay?.(700);
+                                return true;
+                            }
                         }
                     }
                 }
@@ -5343,12 +6047,18 @@
                         if (!separateSubmitNode) separateSubmitNode = c.node;
                         continue;
                     }
-                    if (/^(tiếp tục|câu tiếp|câu tiếp theo|câu sau|next|continue)$/i.test(t) || /(btnnext|nextbtn|continue)/i.test(nl)) {
+                    if (/^(tiếp tục|câu tiếp|câu tiếp theo|câu sau|next question|continue)$/i.test(t) || /(btnnext|nextbtn|continue)/i.test(nl)) {
                         if (!separateNextNode) separateNextNode = c.node;
                         continue;
                     }
-                    if (isHudChromeText(t) || /^\d+\s+\d+$/.test(t) || /(next|skip|close|sound|back|reset|hint|scroll)/.test(nl)) continue;
-                    if (/^(tiếp tục|bỏ qua|nghe lại|next|ok|start|score|\d+(\.\d+)?)$/i.test(t)) continue;
+                    if (isHudChromeText(t) || /^\d+\s+\d+$/.test(t) || /(skip|close|sound|back|reset|hint|scroll)/.test(nl)) continue;
+                    if (/^(tiếp tục|bỏ qua|nghe lại|score)$/i.test(t)) continue;
+                    // Only filter ambiguous English words ("next", "ok", "start") or numbers when node name indicates chrome, NOT an option button
+                    const looksLikeOptNode = /(opt|choice|ans|item|btn_?[a-d0-4]|cau)/i.test(nl);
+                    if (!looksLikeOptNode && (/^(next|ok|start)$/i.test(t) || (/(next|ok|start|timer|score)/i.test(nl) && /^\d+(\.\d+)?$/.test(t)))) {
+                        if (/^next$/i.test(t) && !separateNextNode) separateNextNode = c.node;
+                        continue;
+                    }
                     optBtns.push({ ...c, rawText: getNodeRawText(c.node) || c.text });
                 }
                 tabBtns.sort((a, b) => a.num - b.num);
@@ -5357,20 +6067,41 @@
                 let optionImageUrls = [];
                 if (textComp?.buttons?.length) {
                     const activeBtns = textComp.buttons.filter(b => b?.node && canTraverseNode(b.node) && b.btnIdx !== 6);
-                    const isTfButtons = qModel?.questionType === 1 || (activeBtns.length === 2 && activeBtns.every(b => b.btnIdx === 0 || b.btnIdx === 1));
+                    const ownPlainTexts = activeBtns.map(b => decodeHtml(String(b.btnTxt || b.btnContent || getNodeRawText(b.node) || '').replace(/<[^>]+>/g, '')).trim());
+                    const hasRealNonTfText = ownPlainTexts.some(t => t && !/^(true|false|đúng|sai|yes|no|t|f)$/i.test(t));
+                    const isTfButtons = qModel?.questionType === 1 || (
+                        activeBtns.length === 2 &&
+                        activeBtns.every(b => b.btnIdx === 0 || b.btnIdx === 1) &&
+                        !hasRealNonTfText
+                    );
+                    const modelAnsArr = Array.isArray(qModel?.answearArr) ? qModel.answearArr : [];
                     const compBtns = activeBtns
                         .map((b, idx) => {
                             if (isTfButtons && (b.btnIdx === 0 || b.btnIdx === 1)) {
                                 const tfTxt = b.btnIdx === 1 ? 'True' : 'False';
                                 return { node: b.node, text: tfTxt, rawText: tfTxt, btnComp: b, name: b.node.name || '' };
                             }
-                            const modelAns = qModel?.answearArr?.[idx];
+                            // Read button's OWN text FIRST so shuffled textComp.buttons never click the wrong button!
+                            const ownRaw = String(b.btnTxt || b.btnContent || getNodeRawText(b.node) || '').trim();
+                            const ownPlain = decodeHtml(ownRaw.replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim();
+                            let matchedModelAns = null;
+                            if (ownPlain && modelAnsArr.length > 0) {
+                                const ownLower = stripOptPrefix(ownPlain).toLowerCase();
+                                matchedModelAns = modelAnsArr.find(a =>
+                                    a && !a.hasImage && a.content &&
+                                    stripOptPrefix(decodeHtml(String(a.content).replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim()).toLowerCase() === ownLower
+                                ) || null;
+                            }
+                            const fallbackModelAns = !ownPlain ? modelAnsArr[idx] : null;
+                            // Preserve <u> / <color> emphasis from matched answearArr entry when button's own text lacks markup
                             const rawOpt = String(
-                                (modelAns && !modelAns.hasImage && modelAns.content) ||
-                                b.btnTxt || b.btnContent || getNodeRawText(b.node) || ''
+                                (matchedModelAns && /<(u|color)/i.test(String(matchedModelAns.content || '')) && !/<(u|color)/i.test(ownRaw) ? matchedModelAns.content : '') ||
+                                ownRaw ||
+                                (fallbackModelAns && !fallbackModelAns.hasImage && fallbackModelAns.content) ||
+                                ''
                             ).trim();
-                            let txt = rawOpt.replace(/<[^>]+>/g, '').trim();
-                            const imgUrl = String(b.btnUrl || (modelAns?.hasImage ? modelAns.content : '') || '').trim();
+                            let txt = decodeHtml(rawOpt.replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim();
+                            const imgUrl = String(b.btnUrl || (fallbackModelAns?.hasImage ? fallbackModelAns.content : '') || (matchedModelAns?.hasImage ? matchedModelAns.content : '') || '').trim();
                             if (imgUrl) {
                                 optionImageUrls[idx] = imgUrl;
                                 if (!txt) txt = `[Image: ${imgUrl.split('/').pop()}]`;
@@ -5413,12 +6144,15 @@
                     qModel?.audioUrl ||
                     ((!qModel || qModelHasAudio) ? (textComp?.remoteSound || gamePlayComp?.remoteSound || '') : '')
                 ).replace(/\.MP3$/i, '.mp3').trim();
-                const imageUrl = String(
+                let imageUrl = String(
                     ((descPart?.hasImage || isImgUrlStr(descPart?.content)) && descPart.content) ||
                     ((contPart?.hasImage || isImgUrlStr(contPart?.content)) && contPart.content) ||
                     qModel?.imageUrl ||
                     ((!qModel || qModelHasImage) ? (textComp?.imageUrl || '') : '')
                 ).trim();
+                if (!imageUrl && (!qModel || qModelHasImage) && optionImageUrls.length === 0) {
+                    imageUrl = extractSceneRemoteImageUrls(cocosScene)[0] || '';
+                }
 
                 const modelPlain = modelText.replace(/\[([^\]]+)\]/g, '$1');
                 const longPassages = stemTexts.filter(t => t.length >= 60 && (!modelPlain || !modelPlain.includes(t)));
@@ -5432,10 +6166,13 @@
                 if (!audioUrl && /(listen|nghe|audio|sound|recording)/i.test(qPrompt) && IOE.state.lastMediaAudioUrl && (Date.now() - (IOE.state.lastMediaAudioAt || 0) < 25000)) {
                     audioUrl = IOE.state.lastMediaAudioUrl;
                 }
-                const maxInput = Number(contPart?.maxInput || 0);
+                const rawMaxInput = Number(contPart?.maxInput || 0);
+                const maxInput = (rawMaxInput > 0 && rawMaxInput < 18) ? rawMaxInput : 0;
 
+                const optStrings = optBtns.map(b => b.text);
                 const qId = qModel?.questionId ?? null;
-                const qKey = String(qId || `${qPrompt.slice(0, 96)}#${qPrompt.slice(-64)}:${qPrompt.length}`);
+                const mediaSig = `${audioUrl.slice(-36)}|${imageUrl.slice(-36)}|${optionImageUrls.join(',').slice(-48)}`;
+                const qKey = String(qId || `${qPrompt.slice(0, 72)}#${qPrompt.slice(-48)}:${qPrompt.length}|${optStrings.join('/').slice(0, 64)}|${mediaSig}`);
 
                 // Anti-double-click cooldown during transition animation for the same question
                 const cooldownMs = IOE.featureConfigs?.questionMode === 'turbo' ? 700 : 2200;
@@ -5448,7 +6185,6 @@
                     IOE.state.questStartedAt = Date.now();
                 }
 
-                const optStrings = optBtns.map(b => b.text);
                 const displayOptions = optBtns.map(b => fmtEmph(b.rawText || b.text) || b.text);
                 const isBlankTask = maxInput > 0 || (typeof textComp?.inputTxt === 'string' && optBtns.length === 0);
                 const meta = await IOE.question?.solveQuestion(
@@ -5881,13 +6617,14 @@
 
     function getElRichText(el) {
         if (!el) return '';
+        const dec = IOE.question?.decodeHtmlEntities || ((s) => String(s || ''));
         try {
             if (el.querySelector && el.querySelector('u, [style*="underline"]')) {
                 const fmt = IOE.question?.preserveEmphasisText;
                 if (fmt) return fmt(el.innerHTML);
             }
         } catch (e) {}
-        return (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+        return dec((el.innerText || el.textContent || '')).replace(/\s+/g, ' ').trim();
     }
 
     function getEditableInputs(root) {
@@ -6103,7 +6840,8 @@
                 const taskHint = isDomReorder ? 'reorder' : (isMultiBlankInputs ? 'multiblank' : (inputs.length > 0 && !options.length ? 'blank' : ''));
 
                 const rawDomId = qEl?.dataset?.id || (qEl?.id && !/^(question|exam|quiz|root|content|title)/i.test(qEl.id) ? qEl.id : '');
-                const qKey = `${rawDomId || 'dom'}::${qText.slice(0, 72)}#${qText.slice(-48)}:${taskOpts.join('|').slice(0, 64)}`;
+                const domMediaSig = `${media.audioUrl.slice(-36)}|${media.imageUrl.slice(-36)}|${(media.optionImageUrls || []).join(',').slice(-48)}`;
+                const qKey = `${rawDomId || 'dom'}::${qText.slice(0, 72)}#${qText.slice(-48)}:${taskOpts.join('|').slice(0, 64)}|${domMediaSig}`;
 
                 const cooldownMs = IOE.featureConfigs?.questionMode === 'turbo' ? 700 : 2200;
                 if (!forceRun && IOE.state.lastAnsweredQuestKey === qKey && (Date.now() - (IOE.state.lastAnsweredAt || 0)) < cooldownMs) {
@@ -6174,15 +6912,22 @@
     function setSelectValue(sel, targetAns) {
         if (!sel || sel.tagName !== 'SELECT') return false;
         const cleanAns = stripPrefix(targetAns).toLowerCase();
+        const noDotAns = cleanAns.replace(/[.!?;:,]+$/, '').trim();
         const opts = Array.from(sel.options);
         let matched = opts.find(o => stripPrefix(o.textContent || o.value || '').toLowerCase() === cleanAns);
-        if (!matched && cleanAns.length >= 2) {
-            matched = opts.find(o => stripPrefix(o.textContent || o.value || '').toLowerCase().includes(cleanAns));
+        if (!matched && noDotAns) {
+            matched = opts.find(o => stripPrefix(o.textContent || o.value || '').toLowerCase().replace(/[.!?;:,]+$/, '').trim() === noDotAns);
         }
         if (!matched && /^[a-d]\.?$/i.test(String(targetAns).trim())) {
             const validOpts = opts.filter(o => o.value && !/^(--|chọn|select)/i.test((o.textContent || '').trim()));
             const idx = String(targetAns).trim().toLowerCase().charCodeAt(0) - 97;
             if (validOpts[idx]) matched = validOpts[idx];
+        }
+        if (!matched && noDotAns.length >= 2) {
+            const esc = noDotAns.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const rx = new RegExp(`(?:^|\\b)${esc}(?:\\b|$)`, 'i');
+            const wbHits = opts.filter(o => rx.test(stripPrefix(o.textContent || o.value || '')));
+            if (wbHits.length === 1) matched = wbHits[0];
         }
         if (!matched) return false;
         const desc = Object.getOwnPropertyDescriptor(win.HTMLSelectElement?.prototype || HTMLSelectElement.prototype, 'value');
@@ -6195,7 +6940,8 @@
     }
 
     function stripPrefix(s) {
-        return String(s || '').replace(/^[A-D]\s*[.:)\]]\s*/, '').replace(/\[([^\]]+)\]/g, '$1').trim();
+        const dec = IOE.question?.decodeHtmlEntities || ((x) => String(x || ''));
+        return dec(String(s || '')).replace(/^[A-D]\s*[.:)\]]\s*/, '').replace(/\[([^\]]+)\]/g, '$1').trim();
     }
 
     function fillAnswer(ans, area = null, meta = null) {
@@ -6287,16 +7033,25 @@
                 .filter(el => isElVisible(el) && el.tagName !== 'A' && !isActionChromeText(el.innerText || el.textContent));
         }
         if (choices.length > 0) {
+            const noDotAns = cleanAns.replace(/[.!?;:,]+$/, '').trim();
             // Pass 1: exact text match
             let matched = choices.find(c => {
                 const ct = stripPrefix(c.innerText || c.textContent || c.value || '').toLowerCase();
                 return ct && ct === cleanAns;
             });
+            // Pass 1B: trailing-punctuation-tolerant exact match
+            if (!matched && noDotAns) {
+                matched = choices.find(c => {
+                    const ct = stripPrefix(c.innerText || c.textContent || c.value || '').toLowerCase().replace(/[.!?;:,]+$/, '').trim();
+                    return ct && ct === noDotAns;
+                });
+            }
             // Pass 2: word-boundary match (>= 2 chars)
-            if (!matched && cleanAns.length >= 2) {
-                const esc = cleanAns.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                const rx = new RegExp(`(^|\\s)${esc}(\\s|$)`, 'i');
-                matched = choices.find(c => rx.test(stripPrefix(c.innerText || c.textContent || c.value || '')));
+            if (!matched && noDotAns.length >= 2) {
+                const esc = noDotAns.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                const rx = new RegExp(`(?:^|\\b)${esc}(?:\\b|$)`, 'i');
+                const wbHits = choices.filter(c => rx.test(stripPrefix(c.innerText || c.textContent || c.value || '')));
+                if (wbHits.length === 1) matched = wbHits[0];
             }
             // Pass 3: explicit letter A/B/C/D
             if (!matched && /^[a-d]\.?$/.test(normAns)) {

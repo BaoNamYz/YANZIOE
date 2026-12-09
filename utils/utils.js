@@ -87,7 +87,7 @@
         return btoa(bin);
     }
 
-    function buildWhisperFormData(multipartAudioBase64, whisperModel) {
+    function buildWhisperFormData(multipartAudioBase64, whisperModel, whisperPrompt = '') {
         const binStr = atob(multipartAudioBase64);
         const bytes = new Uint8Array(binStr.length);
         for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
@@ -95,6 +95,7 @@
         fd.append('file', new Blob([bytes], { type: 'audio/mpeg' }), 'question.mp3');
         fd.append('model', whisperModel || 'whisper-large-v3-turbo');
         fd.append('language', 'en');
+        if (whisperPrompt) fd.append('prompt', String(whisperPrompt).slice(0, 220));
         return fd;
     }
 
@@ -106,7 +107,7 @@
     }
 
     async function requestExternal(url, options = {}) {
-        const { method = 'GET', headers = {}, body = undefined, timeoutMs = 18000, responseType = 'text', multipartAudioBase64 = '', whisperModel = '' } = options;
+        const { method = 'GET', headers = {}, body = undefined, timeoutMs = 18000, responseType = 'text', multipartAudioBase64 = '', whisperModel = '', whisperPrompt = '' } = options;
 
         // Channel 1: Extension MV3 Background Bridge (zero CSP/CORS restrictions)
         if (document.documentElement?.dataset?.ioeBridge === '1') {
@@ -126,7 +127,7 @@
                 window.postMessage({
                     type: 'IOE_BRIDGE_FETCH_REQ',
                     id,
-                    payload: { url, method, headers, body, responseType, multipartAudioBase64, whisperModel }
+                    payload: { url, method, headers, body, responseType, multipartAudioBase64, whisperModel, whisperPrompt }
                 }, '*');
             });
             if (bridgeRes) {
@@ -144,7 +145,7 @@
                 let gmData = body;
                 let gmMethod = method;
                 if (multipartAudioBase64) {
-                    gmData = buildWhisperFormData(multipartAudioBase64, whisperModel);
+                    gmData = buildWhisperFormData(multipartAudioBase64, whisperModel, whisperPrompt);
                     gmMethod = 'POST';
                     delete cleanHeaders['Content-Type'];
                 }
@@ -186,7 +187,7 @@
             let fetchBody = body;
             let fetchMethod = method;
             if (multipartAudioBase64) {
-                fetchBody = buildWhisperFormData(multipartAudioBase64, whisperModel);
+                fetchBody = buildWhisperFormData(multipartAudioBase64, whisperModel, whisperPrompt);
                 fetchMethod = 'POST';
                 delete cleanHeaders['Content-Type'];
             }
@@ -269,7 +270,7 @@
 
     let _devHarnessLicensed = false;
     const ioeState = {
-        version: '1.3.4',
+        version: '1.3.5',
         events,
         toast,
         delay,

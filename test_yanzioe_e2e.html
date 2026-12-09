@@ -1131,9 +1131,9 @@
                 const res39 = await window.IOE.question.solveQuestion(
                     'q_phonetics_39',
                     'Choose the word with different underlined sound:',
-                    ['chair', 'chemistry', 'children', 'cheese'],
+                    ['chair', 'chemistry', 'chimpanzee', 'chutney'],
                     '',
-                    { displayOptions: ['[ch]air', '[ch]emistry', '[ch]ildren', '[ch]eese'] }
+                    { displayOptions: ['[ch]air', '[ch]emistry', '[ch]impanzee', '[ch]utney'] }
                 );
                 window.fetch = prevFetch39;
                 window.IOE.featureConfigs.apiKey = prevKey39;
@@ -1887,8 +1887,334 @@
                 log('64. 2-pass independent self-verification overrides wrong 1st-pass -ed answer & syncs index+answer',
                     calls64 === 2 && sawVerifyPrompt64 === true && r64?.answer === 'watched' && r64?.index === 0);
 
+                // Test 65: Deterministic 0ms Phonology Oracle (-ed, -s/-es, MOET/IOE IPA ch/h/oo/th) — 0 network calls!
+                window.IOE.state.correctAnswers.clear();
+                const prevFetch65 = window.fetch;
+                const prevKey65 = window.IOE.featureConfigs.apiKey;
+                let netCalls65 = 0;
+                window.IOE.featureConfigs.apiKey = 'AIzaSyTestPron65';
+                window.fetch = async () => { netCalls65++; throw new Error('Should solve in 0ms without network'); };
+                const p65_ed1 = await window.IOE.question.solveQuestion(null, 'Choose the word whose underlined part is pronounced differently:', ['watched', 'played', 'loved', 'cleaned'], '', { displayOptions: ['watch[ed]', 'play[ed]', 'lov[ed]', 'clean[ed]'] });
+                const p65_ed2 = await window.IOE.question.solveQuestion(null, 'Choose the word whose underlined part is pronounced differently:', ['naked', 'baked', 'cooked', 'liked'], '', { displayOptions: ['nak[ed]', 'bak[ed]', 'cook[ed]', 'lik[ed]'] });
+                const p65_es1 = await window.IOE.question.solveQuestion(null, 'Choose the word whose underlined part is pronounced differently:', ['books', 'cats', 'maps', 'dogs'], '', { displayOptions: ['book[s]', 'cat[s]', 'map[s]', 'dog[s]'] });
+                const p65_es2 = await window.IOE.question.solveQuestion(null, 'Choose the word whose underlined part is pronounced differently:', ['watches', 'washes', 'boxes', 'goes'], '', { displayOptions: ['watch[es]', 'wash[es]', 'box[es]', 'go[es]'] });
+                const p65_ch = await window.IOE.question.solveQuestion(null, 'Choose the word whose underlined part is pronounced differently:', ['chemistry', 'chair', 'chicken', 'children'], '', { displayOptions: ['[ch]emistry', '[ch]air', '[ch]icken', '[ch]ildren'] });
+                const p65_h = await window.IOE.question.solveQuestion(null, 'Choose the word whose underlined part is pronounced differently:', ['hour', 'house', 'happy', 'hotel'], '', { displayOptions: ['[h]our', '[h]ouse', '[h]appy', '[h]otel'] });
+                const p65_oo = await window.IOE.question.solveQuestion(null, 'Choose the word whose underlined part is pronounced differently:', ['book', 'foot', 'good', 'food'], '', { displayOptions: ['b[oo]k', 'f[oo]t', 'g[oo]d', 'f[oo]d'] });
+                const p65_th = await window.IOE.question.solveQuestion(null, 'Choose the word whose underlined part is pronounced differently:', ['think', 'thank', 'three', 'this'], '', { displayOptions: ['[th]ink', '[th]ank', '[th]ree', '[th]is'] });
+                window.fetch = prevFetch65;
+                window.IOE.featureConfigs.apiKey = prevKey65;
+                log('65. Deterministic 0ms Phonology Oracle solves -ed, -s/-es & MOET/IOE IPA (ch/h/oo/th) with 0 AI calls',
+                    netCalls65 === 0 &&
+                    p65_ed1?.answer === 'watched' && p65_ed2?.answer === 'naked' &&
+                    p65_es1?.answer === 'dogs' && p65_es2?.answer === 'goes' &&
+                    p65_ch?.answer === 'chemistry' && p65_h?.answer === 'hour' &&
+                    p65_oo?.answer === 'food' && p65_th?.answer === 'this');
+
+                // Test 66: HTML Entity Decoding + strict matchCocosButton/matchClozeOption (NO unanchored .includes() false hits!)
+                const dec66 = window.IOE.question.decodeHtmlEntities('I don&#39;t think it&rsquo;s A &amp; B&nbsp;now.');
+                const btnEnt66 = window.IOE.canvas.matchCocosButton([{ text: 'don&#39;t', id: 1 }, { text: 'doesn&#39;t', id: 2 }], "don't");
+                const btnDot66 = window.IOE.canvas.matchCocosButton([{ text: 'went.', id: 1 }, { text: 'go.', id: 2 }], 'went');
+                const noFalseThe66 = window.IOE.canvas.matchCocosButton([{ text: 'there', id: 1 }, { text: 'their', id: 2 }], 'the');
+                const noFalseEat66 = window.IOE.canvas.matchCocosButton([{ text: 'great', id: 1 }, { text: 'create', id: 2 }], 'eat');
+                const clozeIn66 = window.IOE.question.matchClozeOption('in', ['into', 'inside', 'in', 'on']);
+                const clozeNoSub66 = window.IOE.question.matchClozeOption('in', ['into', 'inside']);
+                log('66. Decodes HTML entities & blocks unanchored substring collisions ("the"!="there", "eat"!="great", "in"!="into")',
+                    dec66 === "I don't think it's A & B now." &&
+                    btnEnt66?.id === 1 && btnDot66?.id === 1 &&
+                    noFalseThe66 === null && noFalseEat66 === null &&
+                    clozeIn66 === 'in' && clozeNoSub66 === 'in');
+
+                // Test 67: Shuffled textComp.buttons vs answearArr clicks RIGHT button & preserves <u> + non-TF 2-btn MCQ + numeric/keyword options NOT dropped
+                window.IOE.state.correctAnswers.clear();
+                window.IOE.state.lastAnsweredQuestKey = '';
+                window.IOE.state.lastAnsweredAt = 0;
+                let clickedName67a = '';
+                let clickedName67b = '';
+                const mkShufBtn67 = (name, btnIdx, txt) => {
+                    const node = { name, active: true, activeInHierarchy: true, visible: true, opacity: 255, children: [] };
+                    const comp = { btnIdx, btnTxt: txt, node };
+                    node._components = [comp];
+                    return comp;
+                };
+                // Shuffled relative to answearArr (answearArr has chemistry at 0, chair at 1; buttons have chair at 0, chemistry at 1!)
+                const b67_0 = mkShufBtn67('btnChair', 2, 'chair');
+                const b67_1 = mkShufBtn67('btnChem', 3, 'chemistry');
+                const b67_2 = mkShufBtn67('btnChick', 4, 'chicken');
+                const b67_3 = mkShufBtn67('btnChild', 5, 'children');
+                const tc67a = {
+                    canClick: true,
+                    buttons: [b67_0, b67_1, b67_2, b67_3],
+                    questionModel: {
+                        questionId: 'q_shuf_67a', questionType: 2,
+                        questionDescription: { content: 'Choose the word whose underlined part is pronounced differently:' },
+                        questionContent: { content: '' },
+                        answearArr: [
+                            { content: '<u>ch</u>emistry', hasImage: false },
+                            { content: '<u>ch</u>air', hasImage: false },
+                            { content: '<u>ch</u>icken', hasImage: false },
+                            { content: '<u>ch</u>ildren', hasImage: false }
+                        ]
+                    },
+                    onButtonClick(ev) { clickedName67a = ev.currentTarget.name; this.canClick = false; }
+                };
+                window.cc = {
+                    winSize: { width: 1015, height: 955 },
+                    director: { getRunningScene: () => ({ active: true, activeInHierarchy: true, _components: [tc67a], children: [b67_0.node, b67_1.node, b67_2.node, b67_3.node] }) }
+                };
+                const ok67a = await window.IOE.canvas.solveCanvasGame(true);
+
+                // Non-TF 2-button MCQ (btnIdx 0 & 1 with real texts "is" & "are", questionType=2) MUST NOT become True/False!
+                const b67_is = mkShufBtn67('btnIs', 0, 'is');
+                const b67_are = mkShufBtn67('btnAre', 1, 'are');
+                const tc67b = {
+                    canClick: true,
+                    buttons: [b67_is, b67_are],
+                    questionModel: {
+                        questionId: 'q_nontf_67b', questionType: 2,
+                        questionDescription: { content: 'They ___ students.' },
+                        questionContent: { content: '' },
+                        answearArr: [{ content: 'is', hasImage: false }, { content: 'are', hasImage: false }]
+                    },
+                    onButtonClick(ev) { clickedName67b = ev.currentTarget.name; this.canClick = false; }
+                };
+                window.IOE.state.correctAnswers.set('q_nontf_67b', 'are');
+                window.cc.director.getRunningScene = () => ({ active: true, activeInHierarchy: true, _components: [tc67b], children: [b67_is.node, b67_are.node] });
+                const ok67b = await window.IOE.canvas.solveCanvasGame(true);
+
+                // Generic Cocos2d buttons with English answer "next" / numeric "1998" inside opt_* nodes must NOT be dropped
+                let clickedNum67c = '';
+                function Btn67c(evs) { this.interactable = true; this.clickEvents = evs || []; }
+                const mkOpt67c = (nm, txt) => {
+                    const node = { name: nm, active: true, activeInHierarchy: true, visible: true, opacity: 255, _string: txt, children: [], convertToWorldSpaceAR: () => ({ x: 200, y: 200 }) };
+                    const b = new Btn67c([{ emit() { clickedNum67c = txt; } }]);
+                    node._components = [b];
+                    node.getComponent = (t) => (t === Btn67c || t === 'cc.Button') ? b : null;
+                    return node;
+                };
+                const qNode67c = { name: 'qStem67c', active: true, activeInHierarchy: true, visible: true, opacity: 255, _string: 'When was Google founded?', children: [], convertToWorldSpaceAR: () => ({ x: 300, y: 500 }) };
+                const o67c_1 = mkOpt67c('opt_a', '1998');
+                const o67c_2 = mkOpt67c('opt_b', 'next');
+                window.IOE.state.correctAnswers.set('when was google founded?', '1998');
+                window.cc.Button = Btn67c;
+                window.cc.Component = { EventHandler: { emitEvents(evs, e) { for (const ev of evs) ev.emit([e]); } } };
+                window.cc.director.getRunningScene = () => ({ active: true, activeInHierarchy: true, _components: [], children: [qNode67c, o67c_1, o67c_2] });
+                const ok67c = await window.IOE.canvas.solveCanvasGame(true);
+                delete window.cc;
+                log('67. Shuffled textComp.buttons clicks right btn + keeps <u>, protects 2-btn non-TF MCQ & keeps numeric/keyword opt buttons',
+                    ok67a === true && clickedName67a === 'btnChem' &&
+                    ok67b === true && clickedName67b === 'btnAre' &&
+                    ok67c === true && clickedNum67c === '1998');
+
+                // Test 68: extractMissingLetters never truncates wrong-length word + spaced/hyphen masks + variable-length EditBox (maxLength=20)
+                const noTrunc68 = window.IOE.question.extractMissingLetters('She is ______. ', 'beautiful', 6, 'beautiful');
+                const spaced68 = window.IOE.question.extractMissingLetters('Go to sc _ _ ol.', 'school', 2, 'school');
+                const hyphen68 = window.IOE.question.extractMissingLetters('Send an e-m__l.', 'e-mail', 2, 'e-mail');
+                const varAnn68 = window.IOE.question.annotateBlanksWithLengths('He ____ to school.', [20]);
+                // DienDoanVan with Cocos default unrestricted maxLength=20 accepts 6-char word "played" cleanly!
+                window.IOE.state.correctAnswers.clear();
+                window.IOE.state.lastAnsweredQuestKey = '';
+                window.IOE.state.lastAnsweredAt = 0;
+                function Eb68(ml) { this.string = ''; this.maxLength = ml; this.textChanged = []; this.editingDidEnded = []; }
+                const eb68 = new Eb68(20);
+                const ebNode68 = { name: '0', active: true, activeInHierarchy: true, _components: [eb68], getComponent: (t) => (t === Eb68 || t === 'cc.EditBox') ? eb68 : null, children: [] };
+                const ddv68 = {
+                    __classname__: 'DienDoanVan',
+                    txtQuestion: { string: 'Yesterday he ____ football.' },
+                    questData: 'Yesterday he ____ football.',
+                    contentAnswer: { children: [] },
+                    results: [ebNode68],
+                    getFirstEditBox() { return eb68; },
+                    isAnswerAll() { return eb68.string.length > 0; }
+                };
+                let submitted68 = '';
+                const tc68 = {
+                    canClick: true, inputTxt: '', dienDoanVan: ddv68, buttons: [],
+                    onKeyEnterPress() { submitted68 = eb68.string; },
+                    questionModel: { questionId: 'ddv_var_68', questionType: 5, questionContent: { content: 'Yesterday he ____ football.', maxInput: 20 } }
+                };
+                window.IOE.state.correctAnswers.set('ddv_var_68', 'played');
+                window.cc = {
+                    winSize: { width: 1015, height: 955 }, EditBox: Eb68,
+                    director: { getRunningScene: () => ({ active: true, activeInHierarchy: true, _components: [tc68, ddv68], children: [] }) }
+                };
+                const ok68 = await window.IOE.canvas.solveCanvasGame(true);
+                delete window.cc;
+                log('68. Never truncates wrong-length blanks, handles spaced/hyphen masks & allows variable-length EditBox (maxLength=20)',
+                    noTrunc68.length === 9 && spaced68 === 'ho' && hyphen68 === 'ai' &&
+                    varAnn68.includes('any word length') && ok68 === true && submitted68 === 'played');
+
+                // Test 69: Blind Pass 2 (zero anchoring!) + Pass 3 Tie-Breaker Judge rescues right Pass 1 from wrong Pass 2
+                window.IOE.state.correctAnswers.clear();
+                const prevKey69 = window.IOE.featureConfigs.apiKey;
+                const prevFetch69 = window.fetch;
+                const prevMode69 = window.IOE.featureConfigs.questionMode;
+                let calls69 = 0;
+                let pass2Blind69 = false;
+                let sawJudge69 = false;
+                window.IOE.featureConfigs.apiKey = 'AIzaSyTestTie69';
+                window.IOE.featureConfigs.questionMode = 'stealth';
+                window.IOE.state._enableTieBreakForTest = true;
+                window.fetch = async (url, opts) => {
+                    calls69++;
+                    const bodyTxt = opts?.body || '';
+                    if (calls69 === 2) {
+                        pass2Blind69 = bodyTxt.includes('INDEPENDENT VERIFICATION') && !bodyTxt.includes('past simple marker yesterday');
+                    }
+                    if (calls69 === 3) {
+                        sawJudge69 = bodyTxt.includes('TIE-BREAKER JUDGE') && bodyTxt.includes('Expert A') && bodyTxt.includes('Expert B');
+                    }
+                    const payload = calls69 === 1
+                        ? { reason: 'past simple marker yesterday -> went', index: 0, answer: 'went' }
+                        : (calls69 === 2
+                            ? { reason: 'hallucinated present tense', index: 1, answer: 'go' }
+                            : { reason: 'Expert A is correct: yesterday requires past simple went', index: 0, answer: 'went' });
+                    return { ok: true, status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(payload) }] } }] }) };
+                };
+                const r69 = await window.IOE.question.solveQuestion('q_tie_69', 'Yesterday she ___ to school.', ['went', 'go', 'going', 'goes']);
+                window.IOE.state._enableTieBreakForTest = false;
+                window.IOE.featureConfigs.questionMode = prevMode69;
+                window.fetch = prevFetch69;
+                window.IOE.featureConfigs.apiKey = prevKey69;
+                log('69. Blind Pass 2 has zero anchoring & Pass 3 Tie-Breaker Judge rescues right Pass 1 when Pass 2 disagrees',
+                    calls69 === 3 && pass2Blind69 === true && sawJudge69 === true && r69?.answer === 'went' && r69?.index === 0);
+
+                // Test 70: DialogueSort keeps speaker prefix "A:"/"B:", ThiThu image options & q.content audio, HTML 404 media rejection + no blind listening guess
+                window.IOE.state.correctAnswers.clear();
+                const prevKey70 = window.IOE.featureConfigs.apiKey;
+                const prevFetch70 = window.fetch;
+                let sawSpeakerPrefix70 = false;
+                window.IOE.featureConfigs.apiKey = 'AIzaSyTest70';
+                window.fetch = async (url, opts) => {
+                    const u = String(url);
+                    if (u.toLowerCase().includes('bad_404.mp3')) {
+                        const html = '<!DOCTYPE html><html><head><title>404</title></head></html>';
+                        return { ok: true, status: 200, headers: { get: () => 'text/html' }, arrayBuffer: async () => new TextEncoder().encode(html).buffer };
+                    }
+                    if (u.includes('cdn.ioe.vn/')) {
+                        return { ok: true, status: 200, headers: { get: () => u.endsWith('.mp3') ? 'audio/mpeg' : 'image/png' }, arrayBuffer: async () => new Uint8Array([137, 80, 78, 71, 13, 10]).buffer };
+                    }
+                    const b = opts?.body || '';
+                    if (b.includes('A: Hi, Tom!') && b.includes('B: Hello, Ann!')) {
+                        sawSpeakerPrefix70 = true;
+                        return { ok: true, status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ reason: 'A greets then B replies', order: [1, 0], answer: 'A: Hi, Tom! B: Hello, Ann!' }) }] } }] }) };
+                    }
+                    return { ok: true, status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ transcript: 'a red apple', reason: 'apple image is index 1', index: 1, answer: '[Image: apple.png]' }) }] } }] }) };
+                };
+                const r70_dlg = await window.IOE.question.solveQuestion('q_dlg_70', 'Arrange dialogue:', ['B: Hello, Ann!', 'A: Hi, Tom!'], 'reorder');
+                const badMedia70 = await window.IOE.question.fetchMediaBase64('https://cdn.ioe.vn/bad_404.mp3');
+                const noBlindListen70 = await window.IOE.question.solveQuestion('q_listen_404_70', 'Listen and choose the correct answer.', ['cat', 'dog'], '', { audioUrl: 'https://cdn.ioe.vn/bad_404.mp3' });
+
+                // ThiThu with q.content audio (type=2) & image options in nABCD
+                let ttChosenImg70 = '';
+                const tt70 = {
+                    t: 0, wait: false, end: false, arrDone: [],
+                    nQA: { active: true }, nABCD: { active: true }, nFill: { active: false }, nSort: { active: false }, nYESNO: { active: false },
+                    arrBtnABCD: [{ active: true, value: 'https://cdn.ioe.vn/pear.png' }, { active: true, value: 'https://cdn.ioe.vn/apple.png' }],
+                    arrTxtABCD: [{ string: '' }, { string: '' }],
+                    txtQ: { string: 'Listen and choose the right picture:' }, txtQDV: { string: '' },
+                    gameData: {
+                        question: [{
+                            id: 'tt_img_70', type: 10,
+                            content: { type: 2, content: 'https://cdn.ioe.vn/q70.mp3' },
+                            ans: [{ type: 1, content: 'https://cdn.ioe.vn/pear.png' }, { type: 1, content: 'https://cdn.ioe.vn/apple.png' }]
+                        }]
+                    },
+                    initQuestion() {},
+                    onClickABCD(ev) { ttChosenImg70 = ev.currentTarget.value; this.end = true; }
+                };
+                window.cc = {
+                    winSize: { width: 1015, height: 955 },
+                    director: { getRunningScene: () => ({ active: true, activeInHierarchy: true, _components: [tt70], children: [] }) }
+                };
+                const ok70_tt = await window.IOE.canvas.solveCanvasGame(true);
+                delete window.cc;
+                window.fetch = prevFetch70;
+                window.IOE.featureConfigs.apiKey = prevKey70;
+                log('70. Preserves A:/B: DialogueSort prefixes, rejects HTML 404 audio without blind guess & handles ThiThu q.content audio + image options',
+                    sawSpeakerPrefix70 === true && r70_dlg?.order?.join(',') === '1,0' &&
+                    badMedia70 === null && noBlindListen70 === null &&
+                    ok70_tt === true && ttChosenImg70 === 'https://cdn.ioe.vn/apple.png');
+
+                // Test 71: Tier 0 anti-poisoning (generic stems, Reading Comp passage overlap, bare "A") + CLOZE_KNOWLEDGE_BANK option check + media-aware qKey isolation
+                window.IOE.state.correctAnswers.clear();
+                window.IOE.state.clozeAnswers = {};
+                // Poison attempt 1: generic pronunciation stem -> must NOT be stored or matched
+                window.IOE.question.parsePacket({
+                    question: [{ content: 'Choose the word whose underlined part is pronounced differently:', tans: 'wrong_poison' }]
+                });
+                const genericNotStored71 = !window.IOE.state.correctAnswers.has('choosethewordwhoseunderlinedpartpronounceddifferently');
+                // Poison attempt 2: Reading Comp shared passage substring with < 0.78 overlap ratio + bare "A" stem hit
+                const longPass71 = 'Last summer Lan visited her grandparents in Da Nang for two weeks and swam at My Khe beach every morning with her cousins.';
+                window.IOE.state.correctAnswers.set(longPass71.toLowerCase().replace(/[^a-z0-9]/g, ''), 'Da Nang');
+                const prevKey71 = window.IOE.featureConfigs.apiKey;
+                const prevFetch71 = window.fetch;
+                window.IOE.featureConfigs.apiKey = 'AIzaSyTest71';
+                window.fetch = async (url, opts) => {
+                    const b = opts?.body || '';
+                    if (b.includes('How long')) {
+                        return { ok: true, status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ reason: 'for two weeks', index: 1, answer: 'two weeks' }) }] } }] }) };
+                    }
+                    return { ok: true, status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ reason: 'AI cloze fallback', answers: { '1': 'diverse' } }) }] } }] }) };
+                };
+                const r71_rc = await window.IOE.question.solveQuestion(
+                    null,
+                    longPass71 + ' Question: How long did Lan stay with her grandparents in the city?',
+                    ['one week', 'two weeks', 'three weeks', 'a month']
+                );
+                // CLOZE_KNOWLEDGE_BANK option validation: passage matches Vietnam multicultural bank, but row 1 options do NOT contain "multicultural" -> must fall through to AI ("diverse")!
+                const r71_cloze = await window.IOE.question.solveClozePassage(
+                    'Vietnam is becoming more (1) ___ with cuisines from different nations like Japan, Korea, and Italy.',
+                    [{ index: 1, options: ['diverse', 'small', 'quiet', 'cold'] }]
+                );
+                // Consecutive Cocos listening questions with identical stem & different audioUrl/options must NOT collide on qKey cooldown!
+                window.IOE.state.lastAnsweredQuestKey = '';
+                window.IOE.state.lastAnsweredAt = 0;
+                let clicked71_1 = '', clicked71_2 = '';
+                const mkBtn71 = (nm, idx, txt) => {
+                    const node = { name: nm, active: true, activeInHierarchy: true, visible: true, opacity: 255, children: [] };
+                    const comp = { btnIdx: idx, btnTxt: txt, node };
+                    node._components = [comp];
+                    return comp;
+                };
+                const mkListenComp71 = (audio, optA, optB, cb) => ({
+                    canClick: true,
+                    buttons: [mkBtn71('a', 2, optA), mkBtn71('b', 3, optB)],
+                    questionModel: {
+                        questionType: 2,
+                        questionDescription: { hasAudio: true, content: audio },
+                        questionContent: { content: 'Listen and choose the correct answer.' },
+                        answearArr: [{ content: optA }, { content: optB }]
+                    },
+                    onButtonClick(ev) { cb(ev.currentTarget.name); this.canClick = false; }
+                });
+                const tc71_1 = mkListenComp71('https://cdn.ioe.vn/a1.mp3', 'cat', 'dog', n => { clicked71_1 = n; });
+                const tc71_2 = mkListenComp71('https://cdn.ioe.vn/a2.mp3', 'bird', 'fish', n => { clicked71_2 = n; });
+                window.fetch = async (url, opts) => {
+                    const u = String(url);
+                    if (u.includes('cdn.ioe.vn/')) {
+                        return { ok: true, status: 200, headers: { get: () => 'audio/mpeg' }, arrayBuffer: async () => new Uint8Array([73, 68, 51, 3, 0]).buffer };
+                    }
+                    const b = opts?.body || '';
+                    const ans = b.includes('bird') ? { reason: 'audio 2', index: 1, answer: 'fish' } : { reason: 'audio 1', index: 0, answer: 'cat' };
+                    return { ok: true, status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(ans) }] } }] }) };
+                };
+                window.cc = {
+                    winSize: { width: 1015, height: 955 },
+                    director: { getRunningScene: () => ({ active: true, activeInHierarchy: true, _components: [tc71_1], children: tc71_1.buttons.map(b => b.node) }) }
+                };
+                const ok71_1 = await window.IOE.canvas.solveCanvasGame(false);
+                window.cc.director.getRunningScene = () => ({ active: true, activeInHierarchy: true, _components: [tc71_2], children: tc71_2.buttons.map(b => b.node) });
+                const ok71_2 = await window.IOE.canvas.solveCanvasGame(false);
+                delete window.cc;
+                window.fetch = prevFetch71;
+                window.IOE.featureConfigs.apiKey = prevKey71;
+                log('71. Tier 0 blocks generic/RC poisoning, Cloze bank validates option membership & media-aware qKey isolates consecutive listening Qs',
+                    genericNotStored71 && r71_rc?.answer === 'two weeks' && r71_cloze?.['1'] === 'diverse' &&
+                    ok71_1 === true && clicked71_1 === 'a' && ok71_2 === true && clicked71_2 === 'b');
+
                 // Final summary
-                const allPassed = failCount === 0 && passCount >= 66;
+                const allPassed = failCount === 0 && passCount >= 73;
                 document.title = allPassed ? 'YANZIOE_E2E_PASSED' : 'YANZIOE_E2E_FAILED';
                 log(`\n🎉 SUMMARY: ${passCount} PASSED, ${failCount} FAILS. STATUS: ${document.title}`, allPassed);
             } catch (err) {

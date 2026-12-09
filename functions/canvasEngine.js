@@ -8,8 +8,17 @@
         return !!IOE.license?.verifySeal?.('93e7d590b85d867a');
     }
 
+    function decodeHtml(s) {
+        if (IOE.question?.decodeHtmlEntities) return IOE.question.decodeHtmlEntities(s);
+        return String(s || '')
+            .replace(/&nbsp;/gi, ' ')
+            .replace(/&amp;/gi, '&')
+            .replace(/&apos;|&#0*39;|&#x0*27;|&rsquo;|&lsquo;/gi, "'")
+            .replace(/&quot;|&ldquo;|&rdquo;/gi, '"');
+    }
+
     function stripOptPrefix(s, allowBareA = false) {
-        let out = String(s || '').replace(/^[A-D]\s*[.:)\]]\s*/, '');
+        let out = decodeHtml(s).replace(/^[A-D]\s*[.:)\]]\s*/, '');
         if (allowBareA) out = out.replace(/^[A-D]\s+/, '');
         return out.replace(/\[([^\]]+)\]/g, '$1').trim();
     }
@@ -133,7 +142,7 @@
 
     function getNodeText(node) {
         const raw = getNodeRawText(node);
-        return raw ? raw.replace(/<[^>]+>/g, '').trim() : '';
+        return raw ? decodeHtml(raw.replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim() : '';
     }
 
     function getNodeWorldPos(node) {
@@ -201,6 +210,27 @@
             }
             const ch = (typeof node.getChildren === 'function' ? node.getChildren() : node.children) || [];
             for (const c of ch) extractSceneSpriteClues(c, maxDepth, curDepth + 1, out);
+        } catch (e) {}
+        return out;
+    }
+
+    function extractSceneRemoteImageUrls(node, maxDepth = 16, curDepth = 0, out = []) {
+        if (!node || curDepth > maxDepth || !canTraverseNode(node)) return out;
+        try {
+            if (isSelfOpaque(node)) {
+                const cc = win.cc;
+                const sp = (typeof node.getComponent === 'function' && cc?.Sprite) ? node.getComponent(cc.Sprite) : null;
+                const sf = sp?.spriteFrame || sp?._spriteFrame || node._spriteFrame || null;
+                const tex = sf?._texture || sf?.texture || null;
+                const candUrl = String(tex?.url || tex?._nativeUrl || tex?.image?.src || sf?._nativeUrl || '').trim();
+                if (/^https?:\/\/.+\.(png|jpe?g|gif|webp)(\?|$)/i.test(candUrl) &&
+                    !/(bg|background|btn|button|panel|frame|border|icon|bar|box|popup|dialog|mask|cloud|star|coin|heart|sound|audio|avatar|logo|arrow|ui_|ic_)/i.test(candUrl) &&
+                    !out.includes(candUrl)) {
+                    out.push(candUrl);
+                }
+            }
+            const ch = (typeof node.getChildren === 'function' ? node.getChildren() : node.children) || [];
+            for (const c of ch) extractSceneRemoteImageUrls(c, maxDepth, curDepth + 1, out);
         } catch (e) {}
         return out;
     }
@@ -386,29 +416,28 @@
     function matchCocosButton(buttons, ansStr) {
         if (!Array.isArray(buttons) || !buttons.length || !ansStr) return null;
         const hasPairedBare = buttons.length >= 2 &&
-            buttons.some(b => /^A\s+\S/.test(String(b?.text || '').trim())) &&
-            buttons.some(b => /^B\s+\S/.test(String(b?.text || '').trim()));
-        const cleanAns = stripOptPrefix(ansStr, false).toLowerCase();
-        const ansUpper = String(ansStr).trim().toUpperCase();
+            buttons.some(b => /^A\s+\S/.test(decodeHtml(b?.text || '').trim())) &&
+            buttons.some(b => /^B\s+\S/.test(decodeHtml(b?.text || '').trim()));
+        const cleanAns = stripOptPrefix(ansStr, false).replace(/\s+/g, ' ').trim().toLowerCase();
+        const noDotAns = cleanAns.replace(/[.!?;:,]+$/, '').trim();
+        const ansUpper = decodeHtml(ansStr).trim().toUpperCase();
 
         // 1. Exact clean text equality
-        let match = buttons.find(b => stripOptPrefix(b.text, hasPairedBare).toLowerCase() === cleanAns);
+        let match = buttons.find(b => stripOptPrefix(b.text, hasPairedBare).replace(/\s+/g, ' ').trim().toLowerCase() === cleanAns);
         if (match) return match;
 
-        // 2. Word-boundary exact match (only length >= 2 to prevent single-char "a" matching "apple")
-        if (cleanAns.length >= 2) {
-            const esc = cleanAns.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-            const rx = new RegExp(`(^|\\s)${esc}(\\s|$)`, 'i');
-            match = buttons.find(b => rx.test(stripOptPrefix(b.text, hasPairedBare)));
+        // 2. Trailing-punctuation-tolerant exact equality ("went." === "went")
+        if (noDotAns) {
+            match = buttons.find(b => stripOptPrefix(b.text, hasPairedBare).replace(/\s+/g, ' ').trim().toLowerCase().replace(/[.!?;:,]+$/, '').trim() === noDotAns);
             if (match) return match;
         }
 
-        // 3. Explicit single option letter A/B/C/D -> prefix match or sorted index
+        // 3. Explicit single option letter A/B/C/D -> prefix match or index
         const mLet = /^([A-D])\.?$/.exec(ansUpper);
         if (mLet) {
             const letCh = mLet[1];
             match = buttons.find(b => {
-                const up = b.text.trim().toUpperCase();
+                const up = decodeHtml(b.text).trim().toUpperCase();
                 return up === letCh || up.startsWith(letCh + '.') || up.startsWith(letCh + ')') || up.startsWith(letCh + ':') || up.startsWith(letCh + ' ');
             });
             if (match) return match;
@@ -416,13 +445,12 @@
             if (buttons[idx]) return buttons[idx];
         }
 
-        // 4. Safe substring match for >= 3 chars
-        if (cleanAns.length >= 3) {
-            match = buttons.find(b => {
-                const bt = stripOptPrefix(b.text, hasPairedBare).toLowerCase();
-                return bt.length >= 3 && (bt.includes(cleanAns) || cleanAns.includes(bt));
-            });
-            if (match) return match;
+        // 4. Word-boundary exact match ONLY (length >= 2; NEVER unanchored .includes() like "the" -> "there"!)
+        if (noDotAns.length >= 2) {
+            const esc = noDotAns.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const rx = new RegExp(`(?:^|\\b)${esc}(?:\\b|$)`, 'i');
+            const hits = buttons.filter(b => rx.test(stripOptPrefix(b.text, hasPairedBare)));
+            if (hits.length === 1) return hits[0];
         }
         return null;
     }
@@ -438,7 +466,7 @@
         if (allTexts.length === 0 && !clozeComp) return false;
 
         let passageObj = clozeComp?.txtQuestion
-            ? { text: ((typeof clozeComp.questData === 'string' && clozeComp.questData.trim()) ? clozeComp.questData : getNodeText(clozeComp.txtQuestion.node || clozeComp.txtQuestion)).replace(/<[^>]+>/g, '').trim() }
+            ? { text: decodeHtml(((typeof clozeComp.questData === 'string' && clozeComp.questData.trim()) ? clozeComp.questData : getNodeText(clozeComp.txtQuestion.node || clozeComp.txtQuestion)).replace(/<[^>]+>/g, '')).trim() }
             : allTexts.find(t => t.text.length > 50 && (/\(\s*\d+\s*\)|_{3,}|\.{3,}/i.test(t.text)));
         if (!passageObj) passageObj = allTexts.find(t => t.text.length > 85 && t.worldY > H * 0.42);
         if (!passageObj || !passageObj.text) return false;
@@ -919,7 +947,10 @@
                 if (!rNode || !canTraverseNode(rNode)) continue;
                 const eb = findComp(rNode, cc?.EditBox, 'cc.EditBox') || (typeof rNode.maxLength === 'number' ? rNode : null);
                 if (!eb) continue;
-                boxes.push({ node: rNode, eb, maxLen: Number(eb.maxLength || 0) });
+                const rawMax = Number(eb.maxLength || 0);
+                // Cocos EditBox uses -1 or >= 18 (often 20/30) for unrestricted free-word blanks; only 1..17 is fixed char length
+                const maxLen = (rawMax > 0 && rawMax < 18) ? rawMax : 0;
+                boxes.push({ node: rNode, eb, maxLen });
             }
             if (boxes.length === 0) return false;
 
@@ -943,17 +974,6 @@
             if (!qPrompt) return false;
 
             const blankLengths = boxes.map(b => b.maxLen);
-            const qId = qModel?.questionId ?? null;
-            const qKey = String(qId || `ddv:${qPrompt.slice(0, 96)}#${blankLengths.join(',')}`);
-            const cooldownMs = IOE.featureConfigs?.questionMode === 'turbo' ? 700 : 2200;
-            if (!forceRun && IOE.state.lastAnsweredQuestKey === qKey && (Date.now() - (IOE.state.lastAnsweredAt || 0)) < cooldownMs) {
-                return false;
-            }
-            if (IOE.state.currentQuestKey !== qKey) {
-                IOE.state.currentQuestKey = qKey;
-                IOE.state.questStartedAt = Date.now();
-            }
-
             const isAudioUrlStr = (s) => /\.(mp3|wav|ogg|m4a)(\?|$)/i.test(String(s || '').trim());
             const isImgUrlStr = (s) => /\.(png|jpe?g|gif|webp)(\?|$)/i.test(String(s || '').trim());
             const qModelHasAudio = !!(descPart?.hasAudio || contPart?.hasAudio || isAudioUrlStr(descPart?.content) || isAudioUrlStr(contPart?.content) || qModel?.sound || qModel?.audioUrl);
@@ -967,12 +987,26 @@
             if (!audioUrl && /(listen|nghe|audio|sound|recording)/i.test(qPrompt) && IOE.state.lastMediaAudioUrl && (Date.now() - (IOE.state.lastMediaAudioAt || 0) < 25000)) {
                 audioUrl = IOE.state.lastMediaAudioUrl;
             }
-            const imageUrl = String(
+            let imageUrl = String(
                 ((descPart?.hasImage || isImgUrlStr(descPart?.content)) && descPart.content) ||
                 ((contPart?.hasImage || isImgUrlStr(contPart?.content)) && contPart.content) ||
                 qModel?.imageUrl ||
                 ((!qModel || qModelHasImage) ? (textComp?.imageUrl || '') : '')
             ).trim();
+            if (!imageUrl && (!qModel || qModelHasImage)) {
+                imageUrl = extractSceneRemoteImageUrls(scene)[0] || '';
+            }
+
+            const qId = qModel?.questionId ?? null;
+            const qKey = String(qId || `ddv:${qPrompt.slice(0, 84)}#${blankLengths.join(',')}|${audioUrl.slice(-28)}|${imageUrl.slice(-28)}`);
+            const cooldownMs = IOE.featureConfigs?.questionMode === 'turbo' ? 700 : 2200;
+            if (!forceRun && IOE.state.lastAnsweredQuestKey === qKey && (Date.now() - (IOE.state.lastAnsweredAt || 0)) < cooldownMs) {
+                return false;
+            }
+            if (IOE.state.currentQuestKey !== qKey) {
+                IOE.state.currentQuestKey = qKey;
+                IOE.state.questStartedAt = Date.now();
+            }
 
             ddvRef = dienDoanVanComp;
             ddvRef._yanzBusy = true;
@@ -998,9 +1032,9 @@
                     : String(meta.answer).split('|').map(s => s.trim()));
 
             if (vals.length !== boxes.length) return false;
-            const badBlank = boxes.findIndex((b, i) => b.maxLen > 0 && String(vals[i] || '').length !== b.maxLen);
+            const badBlank = boxes.findIndex((b, i) => !String(vals[i] || '').trim() || (b.maxLen > 0 && String(vals[i] || '').length !== b.maxLen));
             if (badBlank >= 0) {
-                IOE.toast(`⚠️ Ô trống #${badBlank + 1} cần ${boxes[badBlank].maxLen} ký tự (nhận "${vals[badBlank] || ''}") — tạm dừng nộp!`, 2200);
+                IOE.toast(`⚠️ Ô trống #${badBlank + 1} cần ${boxes[badBlank].maxLen || 'từ hợp lệ'} ký tự (nhận "${vals[badBlank] || ''}") — tạm dừng nộp!`, 2200);
                 return false;
             }
 
@@ -1187,6 +1221,7 @@
             const usedWords = new WeakSet();
 
             // Tier 0: exact URL/content match between data.game.ans[slotIdx] and listText[j].dataAnswer
+            const matchedSlots = new Set();
             for (let i = 0; i < slots.length; i++) {
                 const targetUrl = normUrl(imgAnsList[i]?.ans || imgAnsList[i]?.content || '');
                 if (!targetUrl) continue;
@@ -1198,7 +1233,48 @@
                 });
                 if (wNode) {
                     usedWords.add(wNode);
+                    matchedSlots.add(i);
                     pairs.push([wNode, slots[i]]);
+                }
+            }
+
+            // Tier 2 AI Vision fallback if any image slot was not matched via Tier 0 RAM URLs
+            if (pairs.length < slots.length) {
+                const slotImgUrls = slots.map((sNode, i) => {
+                    const direct = String(imgAnsList[i]?.ans || imgAnsList[i]?.content || '').trim();
+                    if (/^https?:\/\//i.test(direct)) return direct;
+                    return extractSceneRemoteImageUrls(sNode, 6)[0] || '';
+                });
+                for (let i = 0; i < slots.length; i++) {
+                    if (matchedSlots.has(i)) continue;
+                    const remWords = fsComp.listText.filter(w => w && !usedWords.has(w)).map(w => ({
+                        node: w,
+                        text: decodeHtml(String(w.dataAnswer?.content?.content || w.dataAnswer?.content || getNodeText(w) || '')).trim()
+                    })).filter(x => x.text);
+                    if (remWords.length === 1) {
+                        usedWords.add(remWords[0].node);
+                        matchedSlots.add(i);
+                        pairs.push([remWords[0].node, slots[i]]);
+                        continue;
+                    }
+                    if (!slotImgUrls[i] || remWords.length < 2) continue;
+                    const vMeta = await IOE.question?.solveQuestion(
+                        null,
+                        'Look at the picture carefully and choose the exact matching word/phrase:',
+                        remWords.map(x => x.text),
+                        '',
+                        { imageUrl: slotImgUrls[i] }
+                    );
+                    if (vMeta?.answer) {
+                        const hit = (typeof vMeta.index === 'number' && remWords[vMeta.index])
+                            ? remWords[vMeta.index]
+                            : matchCocosButton(remWords, vMeta.answer);
+                        if (hit) {
+                            usedWords.add(hit.node);
+                            matchedSlots.add(i);
+                            pairs.push([hit.node, slots[i]]);
+                        }
+                    }
                 }
             }
 
@@ -1260,17 +1336,28 @@
             }
 
             const fmtEmph = IOE.question?.preserveEmphasisText || ((s) => String(s || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+            const isUrlStrTT = (s) => /^https?:\/\//i.test(String(s || '').trim());
+            const isAudioUrlTT = (s) => /\.(mp3|wav|ogg|m4a)(\?|$)/i.test(String(s || '').trim());
+            const isImgUrlTT = (s) => /\.(png|jpe?g|gif|webp)(\?|$)/i.test(String(s || '').trim());
             const desc = q.Description || null;
             let audioUrl = '';
             let imageUrl = '';
             let passage = '';
             if (desc) {
-                if (desc.type === 1 && desc.content) imageUrl = String(desc.content).trim();
-                else if (desc.type === 2 && desc.content) audioUrl = String(desc.content).replace(/\.MP3$/i, '.mp3').trim();
+                if ((desc.type === 1 || isImgUrlTT(desc.content)) && desc.content) imageUrl = String(desc.content).trim();
+                else if ((desc.type === 2 || isAudioUrlTT(desc.content)) && desc.content) audioUrl = String(desc.content).replace(/\.MP3$/i, '.mp3').trim();
                 else if (desc.type === 4 && desc.content) passage = fmtEmph(desc.content);
             }
+            if (q.content) {
+                if (!imageUrl && (q.content.type === 1 || isImgUrlTT(q.content.content)) && q.content.content) {
+                    imageUrl = String(q.content.content).trim();
+                } else if (!audioUrl && (q.content.type === 2 || isAudioUrlTT(q.content.content)) && q.content.content) {
+                    audioUrl = String(q.content.content).replace(/\.MP3$/i, '.mp3').trim();
+                }
+            }
             if (!passage && ttComp.txtQDV?.string) passage = fmtEmph(ttComp.txtQDV.string);
-            const rawStem = fmtEmph(q.content?.content || ttComp.txtQ?.string || '');
+            const rawContStr = (q.content?.content && !isUrlStrTT(q.content.content)) ? q.content.content : '';
+            const rawStem = fmtEmph(rawContStr || ttComp.txtQ?.string || '');
             const qPrompt = passage ? `[Passage]: ${passage}\nQuestion: ${rawStem}` : rawStem;
 
             const totalQ = qList.length || IOE.state?.totalExamQuestions || 10;
@@ -1284,10 +1371,33 @@
             // 1. Multiple Choice (nABCD / type 10)
             if (ttComp.nABCD?.active) {
                 const rawAns = Array.isArray(q.ans) ? q.ans : [];
-                const optObjs = rawAns.map((a, idx) => {
-                    const raw = String(a?.content || ttComp.arrTxtABCD?.[idx]?.string || '').trim();
-                    return { idx, raw, text: stripOptPrefix(raw.replace(/<[^>]+>/g, '').trim()), btnNode: ttComp.arrBtnABCD?.[idx] || null };
-                }).filter(o => o.text);
+                const btnArr = Array.isArray(ttComp.arrBtnABCD) ? ttComp.arrBtnABCD : [];
+                const txtArr = Array.isArray(ttComp.arrTxtABCD) ? ttComp.arrTxtABCD : [];
+                const slotCount = Math.max(rawAns.length, btnArr.length);
+                const optionImageUrls = [];
+                const optObjs = [];
+                for (let idx = 0; idx < slotCount; idx++) {
+                    const bNode = btnArr[idx] || null;
+                    if (bNode && bNode.active === false) continue;
+                    // Prefer live button value/label first (in case arrBtnABCD was shuffled relative to q.ans!)
+                    const liveVal = String(bNode?.value || txtArr[idx]?.string || '').trim();
+                    let matchedRaw = rawAns[idx] || null;
+                    if (liveVal && rawAns.length > 0) {
+                        const livePlain = decodeHtml(liveVal.replace(/<[^>]+>/g, '')).trim().toLowerCase();
+                        const byPlain = rawAns.find(a => decodeHtml(String(a?.content || '').replace(/<[^>]+>/g, '')).trim().toLowerCase() === livePlain);
+                        if (byPlain) matchedRaw = byPlain;
+                    }
+                    const raw = String(matchedRaw?.content || liveVal || '').trim();
+                    if (!raw) continue;
+                    const isImgOpt = (matchedRaw?.type === 1) || isImgUrlTT(raw);
+                    if (isImgOpt && isUrlStrTT(raw)) {
+                        optionImageUrls[optObjs.length] = raw;
+                        optObjs.push({ idx: optObjs.length, raw, text: `[Image: ${raw.split('/').pop()}]`, btnNode: bNode });
+                    } else {
+                        const plain = stripOptPrefix(decodeHtml(raw.replace(/<[^>]+>/g, '')).trim());
+                        if (plain) optObjs.push({ idx: optObjs.length, raw, text: plain, btnNode: bNode });
+                    }
+                }
                 if (optObjs.length < 2) return false;
 
                 const meta = await IOE.question?.solveQuestion(
@@ -1295,11 +1405,18 @@
                     qPrompt || 'Choose the best answer',
                     optObjs.map(o => o.text),
                     '',
-                    { audioUrl, imageUrl, displayOptions: optObjs.map(o => fmtEmph(o.raw) || o.text) }
+                    {
+                        audioUrl,
+                        imageUrl,
+                        optionImageUrls: optionImageUrls.filter(Boolean),
+                        displayOptions: optObjs.map(o => fmtEmph(o.raw) || o.text)
+                    }
                 );
                 if (!meta?.answer) return false;
 
-                let matched = matchCocosButton(optObjs, meta.answer);
+                let matched = (optionImageUrls.filter(Boolean).length > 0 && typeof meta.index === 'number' && optObjs[meta.index])
+                    ? optObjs[meta.index]
+                    : matchCocosButton(optObjs, meta.answer);
                 if (!matched && typeof meta.index === 'number' && optObjs[meta.index]) matched = optObjs[meta.index];
                 if (!matched) return false;
 
@@ -1331,7 +1448,10 @@
                     : arrEB.filter(eb => eb && (!eb.node || typeof eb.node.x !== 'number' || eb.node.x < 1000));
                 if (activeEbs.length === 0) return false;
 
-                const blankLengths = activeEbs.map((eb, i) => Number(dataFill[i]?.length || eb.maxLength || 0));
+                const blankLengths = activeEbs.map((eb, i) => {
+                    const rawL = Number(dataFill[i]?.length || eb.maxLength || 0);
+                    return (rawL > 0 && rawL < 18) ? rawL : 0;
+                });
                 const meta = await IOE.question?.solveQuestion(
                     qId,
                     qPrompt,
@@ -1348,9 +1468,9 @@
                         : String(meta.answer).split('|').map(s => s.trim()));
 
                 if (vals.length !== activeEbs.length) return false;
-                const badIdx = blankLengths.findIndex((len, i) => len > 0 && String(vals[i] || '').length !== len);
+                const badIdx = blankLengths.findIndex((len, i) => !String(vals[i] || '').trim() || (len > 0 && String(vals[i] || '').length !== len));
                 if (badIdx >= 0) {
-                    IOE.toast(`⚠️ [Thi Thử] Ô #${badIdx + 1} cần ${blankLengths[badIdx]} ký tự (nhận "${vals[badIdx] || ''}")!`, 2000);
+                    IOE.toast(`⚠️ [Thi Thử] Ô #${badIdx + 1} cần ${blankLengths[badIdx] || 'từ hợp lệ'} ký tự (nhận "${vals[badIdx] || ''}")!`, 2000);
                     return false;
                 }
 
@@ -1426,14 +1546,28 @@
                 return true;
             }
 
-            // 4. Yes/No panel if active
+            // 4. Yes/No panel if active (handles both text & sprite-only Yes/No buttons)
             if (ttComp.nYESNO?.active) {
                 const meta = await IOE.question?.solveQuestion(qId, qPrompt || 'True or False', ['True', 'False'], '', { audioUrl, imageUrl });
                 if (!meta?.answer) return false;
+                const wantTrue = /^(true|yes|đúng|1|t)$/i.test(String(meta.answer).trim());
                 const btns = findCocosClickables(ttComp.nYESNO);
-                const matched = matchCocosButton(btns, meta.answer);
+                let matched = matchCocosButton(btns, wantTrue ? 'True' : 'False');
+                if (!matched) {
+                    matched = btns.find(b => {
+                        const clues = `${b.name || ''} ${b.text || ''} ${extractSceneSpriteClues(b.node, 3).join(' ')}`.toLowerCase();
+                        return wantTrue
+                            ? /\b(true|yes|dung|right|btn_?true|btn_?yes|btn1)\b/.test(clues)
+                            : /\b(false|no|sai|wrong|btn_?false|btn_?no|btn0)\b/.test(clues);
+                    });
+                }
                 if (matched) {
                     await clickCocosNode(matched.node);
+                    IOE.state.lastAnsweredQuestKey = qKey;
+                    IOE.state.lastAnsweredAt = Date.now();
+                    return true;
+                } else if (typeof ttComp.onClickYesNo === 'function') {
+                    ttComp.onClickYesNo(null, wantTrue ? '1' : '0');
                     IOE.state.lastAnsweredQuestKey = qKey;
                     IOE.state.lastAnsweredAt = Date.now();
                     return true;
@@ -1474,26 +1608,34 @@
             }
 
             const fmtEmph = IOE.question?.preserveEmphasisText || ((s) => String(s || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
-            const qPrompt = fmtEmph(q.content?.content || getNodeText(uiComp.rtQuestion?.node || uiComp.rtQuestion) || '') || 'Listen and choose the correct answer';
+            const isUrlStrC3 = (s) => /^https?:\/\//i.test(String(s || '').trim());
+            const isAudioUrlC3 = (s) => /\.(mp3|wav|ogg|m4a)(\?|$)/i.test(String(s || '').trim());
+            const isImgUrlC3 = (s) => /\.(png|jpe?g|gif|webp)(\?|$)/i.test(String(s || '').trim());
+            const rawContC3 = (q.content?.content && !isUrlStrC3(q.content.content)) ? q.content.content : '';
+            const qPrompt = fmtEmph(rawContC3 || getNodeText(uiComp.rtQuestion?.node || uiComp.rtQuestion) || '') || 'Listen and choose the correct answer';
             const rawDesc = String(q.Description?.content || '').trim();
             let audioUrl = '';
             let imageUrl = '';
             if (rawDesc) {
-                if (/\.(mp3|wav|ogg|m4a)(\?|$)/i.test(rawDesc) || q.Description?.type === 2 || uiComp.isQuesAudio) {
+                if (isAudioUrlC3(rawDesc) || q.Description?.type === 2 || (uiComp.isQuesAudio && isUrlStrC3(rawDesc))) {
                     audioUrl = rawDesc.replace(/\.MP3$/i, '.mp3');
-                } else if (/\.(png|jpe?g|gif|webp)(\?|$)/i.test(rawDesc) || q.Description?.type === 1) {
+                } else if (isImgUrlC3(rawDesc) || q.Description?.type === 1) {
                     imageUrl = rawDesc;
                 }
+            }
+            if (q.content?.content) {
+                if (!audioUrl && (q.content.type === 2 || isAudioUrlC3(q.content.content))) audioUrl = String(q.content.content).replace(/\.MP3$/i, '.mp3').trim();
+                if (!imageUrl && (q.content.type === 1 || isImgUrlC3(q.content.content))) imageUrl = String(q.content.content).trim();
             }
 
             const optionImageUrls = [];
             const optObjs = ansArr.map((a, idx) => {
                 const raw = String(a?.content || '').trim();
-                if (/^https?:\/\/.+\.(png|jpe?g|gif|webp)(\?|$)/i.test(raw) || a?.type === 1) {
+                if (isImgUrlC3(raw) || a?.type === 1) {
                     optionImageUrls[idx] = raw;
                     return { idx, raw, text: `[Image: ${raw.split('/').pop()}]` };
                 }
-                return { idx, raw, text: stripOptPrefix(raw.replace(/<[^>]+>/g, '').trim()) };
+                return { idx, raw, text: stripOptPrefix(decodeHtml(raw.replace(/<[^>]+>/g, '')).trim()) };
             });
 
             uiRef = uiComp;
@@ -1504,7 +1646,12 @@
                 qPrompt,
                 optObjs.map(o => o.text),
                 '',
-                { audioUrl, imageUrl, optionImageUrls: optionImageUrls.filter(Boolean) }
+                {
+                    audioUrl,
+                    imageUrl,
+                    optionImageUrls: optionImageUrls.filter(Boolean),
+                    displayOptions: optObjs.map(o => fmtEmph(o.raw) || o.text)
+                }
             );
             if (!meta?.answer) return false;
 
@@ -1618,16 +1765,24 @@
                 }
             }
 
-            // Tier 2 Fallback (AI Batch Pair Matching if dataAnswer RAM not bound)
+            // Tier 2 Fallback (AI Batch Pair Matching if dataAnswer RAM not bound; supports text & image cards)
             if (pairsToClick.length === 0) {
+                const cardImgUrls = [];
                 const cardsWithText = cardNodes.map(n => {
                     const txt = (getNodeText(n) || extractCocosTexts(n, 3).map(t => t.text).join(' ')).trim();
-                    const spriteClue = !txt ? extractSceneSpriteClues(n, 4)[0] : '';
-                    return { node: n, text: txt || (spriteClue ? `[Image: ${spriteClue}]` : '') };
+                    const rawImg = String(n.dataAnswer?.ans || n.dataAnswer?.content?.content || n.dataAnswer?.content || '').trim();
+                    const imgUrl = /^https?:\/\/.+\.(png|jpe?g|gif|webp)(\?|$)/i.test(rawImg)
+                        ? rawImg
+                        : (!txt ? (extractSceneRemoteImageUrls(n, 5)[0] || '') : '');
+                    const spriteClue = (!txt && !imgUrl) ? extractSceneSpriteClues(n, 4)[0] : '';
+                    const label = txt || (imgUrl ? `[Image: ${imgUrl.split('/').pop()}]` : (spriteClue ? `[Image: ${spriteClue}]` : ''));
+                    if (label) cardImgUrls.push(imgUrl || '');
+                    return { node: n, text: label, imgUrl };
                 }).filter(c => c.text);
                 if (cardsWithText.length >= 2) {
                     const qPrompt = getNodeText(matchComp.txtQuestion?.node || matchComp.txtQuestion) || 'Match the exact pairs';
-                    const meta = await IOE.question?.solveQuestion(null, qPrompt, cardsWithText.map(c => c.text), 'pairs');
+                    const optImgs = cardImgUrls.some(Boolean) ? cardImgUrls : [];
+                    const meta = await IOE.question?.solveQuestion(null, qPrompt, cardsWithText.map(c => c.text), 'pairs', optImgs.length ? { optionImageUrls: optImgs } : null);
                     if (Array.isArray(meta?.pairs) && meta.pairs.length > 0 && typeof meta.pairs[0]?.[0] === 'number') {
                         for (const pair of meta.pairs) {
                             const cardA = cardsWithText[pair[0]];
@@ -1708,13 +1863,14 @@
             }
         }
 
-        const normReo = s => String(s || '').toLowerCase()
+        const normReo = s => decodeHtml(String(s || '')).toLowerCase()
             .replace(/[\u2018\u2019`]/g, "'")
             .replace(/[^a-z0-9\s']/g, ' ')
             .replace(/\s+/g, ' ')
             .trim();
 
-        const rawTarget = String(targetSentence || '').trim();
+        const rawTarget = decodeHtml(String(targetSentence || '')).trim();
+        const targetStartsUpper = /^[A-Z]/.test(rawTarget);
         const punctOnlyBlocks = [];
         const availableBlocks = [];
         for (const blk of wordBlocks) {
@@ -1730,17 +1886,34 @@
         let remaining = fullTarget;
         let missingInsertIdx = -1;
 
+        const pickBestCaseIdx = (indices) => {
+            if (indices.length <= 1) return indices[0] ?? -1;
+            const atStart = clickOrder.length === 0;
+            if (atStart && targetStartsUpper) {
+                const capIdx = indices.find(i => /^[A-Z]/.test(String(availableBlocks[i]?.text || '').trim()));
+                if (capIdx !== undefined) return capIdx;
+            } else if (!atStart) {
+                const lowIdx = indices.find(i => /^[a-z]/.test(String(availableBlocks[i]?.text || '').trim()));
+                if (lowIdx !== undefined) return lowIdx;
+            }
+            return indices[0];
+        };
+
         while (remaining.length > 0 && availableBlocks.length > 0) {
             remaining = remaining.trim();
-            let foundIdx = availableBlocks.findIndex(block => {
+            const exactHits = [];
+            availableBlocks.forEach((block, i) => {
                 const cb = normReo(block.text);
-                return cb && (remaining === cb || remaining.startsWith(cb + ' '));
+                if (cb && (remaining === cb || remaining.startsWith(cb + ' '))) exactHits.push(i);
             });
+            let foundIdx = pickBestCaseIdx(exactHits);
             if (foundIdx < 0) {
-                foundIdx = availableBlocks.findIndex(block => {
+                const prefixHits = [];
+                availableBlocks.forEach((block, i) => {
                     const cb = normReo(block.text);
-                    return cb && remaining.startsWith(cb);
+                    if (cb && remaining.startsWith(cb)) prefixHits.push(i);
                 });
+                foundIdx = pickBestCaseIdx(prefixHits);
             }
             if (foundIdx < 0) {
                 let bestPos = Infinity, bestIdx = -1, bestLen = 0;
@@ -2231,13 +2404,17 @@
                     return true;
                 }
                 if (nonChromeClickables.length > 0 && nonChromeClickables.length <= 3) {
-                    for (const c of nonChromeClickables) {
-                        const tl = c.text.toLowerCase();
-                        if (/^(ok|start|play|bắt đầu|chơi ngay|vào chơi|làm bài|tiếp tục|tiếp theo|câu tiếp|câu tiếp theo|next|continue)$/.test(tl)) {
-                            await clickCocosNode(c.node);
-                            IOE.toast('🚀 Tiếp tục màn Cocos2d!', 1100);
-                            await IOE.delay?.(700);
-                            return true;
+                    const hasOptNamedBtn = nonChromeClickables.some(c => /(opt|choice|ans|item|btn_?[a-d])/i.test(c.name || ''));
+                    const hasQuestionStem = nonChromeClickables.length >= 2 && /[?]|_{2,}|\b(what|when|where|which|who|why|how|choose|select|complete|listen)\b/i.test(modalTexts);
+                    if (!hasOptNamedBtn && !hasQuestionStem) {
+                        for (const c of nonChromeClickables) {
+                            const tl = c.text.toLowerCase();
+                            if (/^(ok|start|play|bắt đầu|chơi ngay|vào chơi|làm bài|tiếp tục|tiếp theo|câu tiếp|câu tiếp theo|next|continue)$/.test(tl)) {
+                                await clickCocosNode(c.node);
+                                IOE.toast('🚀 Tiếp tục màn Cocos2d!', 1100);
+                                await IOE.delay?.(700);
+                                return true;
+                            }
                         }
                     }
                 }
@@ -2303,12 +2480,18 @@
                         if (!separateSubmitNode) separateSubmitNode = c.node;
                         continue;
                     }
-                    if (/^(tiếp tục|câu tiếp|câu tiếp theo|câu sau|next|continue)$/i.test(t) || /(btnnext|nextbtn|continue)/i.test(nl)) {
+                    if (/^(tiếp tục|câu tiếp|câu tiếp theo|câu sau|next question|continue)$/i.test(t) || /(btnnext|nextbtn|continue)/i.test(nl)) {
                         if (!separateNextNode) separateNextNode = c.node;
                         continue;
                     }
-                    if (isHudChromeText(t) || /^\d+\s+\d+$/.test(t) || /(next|skip|close|sound|back|reset|hint|scroll)/.test(nl)) continue;
-                    if (/^(tiếp tục|bỏ qua|nghe lại|next|ok|start|score|\d+(\.\d+)?)$/i.test(t)) continue;
+                    if (isHudChromeText(t) || /^\d+\s+\d+$/.test(t) || /(skip|close|sound|back|reset|hint|scroll)/.test(nl)) continue;
+                    if (/^(tiếp tục|bỏ qua|nghe lại|score)$/i.test(t)) continue;
+                    // Only filter ambiguous English words ("next", "ok", "start") or numbers when node name indicates chrome, NOT an option button
+                    const looksLikeOptNode = /(opt|choice|ans|item|btn_?[a-d0-4]|cau)/i.test(nl);
+                    if (!looksLikeOptNode && (/^(next|ok|start)$/i.test(t) || (/(next|ok|start|timer|score)/i.test(nl) && /^\d+(\.\d+)?$/.test(t)))) {
+                        if (/^next$/i.test(t) && !separateNextNode) separateNextNode = c.node;
+                        continue;
+                    }
                     optBtns.push({ ...c, rawText: getNodeRawText(c.node) || c.text });
                 }
                 tabBtns.sort((a, b) => a.num - b.num);
@@ -2317,20 +2500,41 @@
                 let optionImageUrls = [];
                 if (textComp?.buttons?.length) {
                     const activeBtns = textComp.buttons.filter(b => b?.node && canTraverseNode(b.node) && b.btnIdx !== 6);
-                    const isTfButtons = qModel?.questionType === 1 || (activeBtns.length === 2 && activeBtns.every(b => b.btnIdx === 0 || b.btnIdx === 1));
+                    const ownPlainTexts = activeBtns.map(b => decodeHtml(String(b.btnTxt || b.btnContent || getNodeRawText(b.node) || '').replace(/<[^>]+>/g, '')).trim());
+                    const hasRealNonTfText = ownPlainTexts.some(t => t && !/^(true|false|đúng|sai|yes|no|t|f)$/i.test(t));
+                    const isTfButtons = qModel?.questionType === 1 || (
+                        activeBtns.length === 2 &&
+                        activeBtns.every(b => b.btnIdx === 0 || b.btnIdx === 1) &&
+                        !hasRealNonTfText
+                    );
+                    const modelAnsArr = Array.isArray(qModel?.answearArr) ? qModel.answearArr : [];
                     const compBtns = activeBtns
                         .map((b, idx) => {
                             if (isTfButtons && (b.btnIdx === 0 || b.btnIdx === 1)) {
                                 const tfTxt = b.btnIdx === 1 ? 'True' : 'False';
                                 return { node: b.node, text: tfTxt, rawText: tfTxt, btnComp: b, name: b.node.name || '' };
                             }
-                            const modelAns = qModel?.answearArr?.[idx];
+                            // Read button's OWN text FIRST so shuffled textComp.buttons never click the wrong button!
+                            const ownRaw = String(b.btnTxt || b.btnContent || getNodeRawText(b.node) || '').trim();
+                            const ownPlain = decodeHtml(ownRaw.replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim();
+                            let matchedModelAns = null;
+                            if (ownPlain && modelAnsArr.length > 0) {
+                                const ownLower = stripOptPrefix(ownPlain).toLowerCase();
+                                matchedModelAns = modelAnsArr.find(a =>
+                                    a && !a.hasImage && a.content &&
+                                    stripOptPrefix(decodeHtml(String(a.content).replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim()).toLowerCase() === ownLower
+                                ) || null;
+                            }
+                            const fallbackModelAns = !ownPlain ? modelAnsArr[idx] : null;
+                            // Preserve <u> / <color> emphasis from matched answearArr entry when button's own text lacks markup
                             const rawOpt = String(
-                                (modelAns && !modelAns.hasImage && modelAns.content) ||
-                                b.btnTxt || b.btnContent || getNodeRawText(b.node) || ''
+                                (matchedModelAns && /<(u|color)/i.test(String(matchedModelAns.content || '')) && !/<(u|color)/i.test(ownRaw) ? matchedModelAns.content : '') ||
+                                ownRaw ||
+                                (fallbackModelAns && !fallbackModelAns.hasImage && fallbackModelAns.content) ||
+                                ''
                             ).trim();
-                            let txt = rawOpt.replace(/<[^>]+>/g, '').trim();
-                            const imgUrl = String(b.btnUrl || (modelAns?.hasImage ? modelAns.content : '') || '').trim();
+                            let txt = decodeHtml(rawOpt.replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim();
+                            const imgUrl = String(b.btnUrl || (fallbackModelAns?.hasImage ? fallbackModelAns.content : '') || (matchedModelAns?.hasImage ? matchedModelAns.content : '') || '').trim();
                             if (imgUrl) {
                                 optionImageUrls[idx] = imgUrl;
                                 if (!txt) txt = `[Image: ${imgUrl.split('/').pop()}]`;
@@ -2373,12 +2577,15 @@
                     qModel?.audioUrl ||
                     ((!qModel || qModelHasAudio) ? (textComp?.remoteSound || gamePlayComp?.remoteSound || '') : '')
                 ).replace(/\.MP3$/i, '.mp3').trim();
-                const imageUrl = String(
+                let imageUrl = String(
                     ((descPart?.hasImage || isImgUrlStr(descPart?.content)) && descPart.content) ||
                     ((contPart?.hasImage || isImgUrlStr(contPart?.content)) && contPart.content) ||
                     qModel?.imageUrl ||
                     ((!qModel || qModelHasImage) ? (textComp?.imageUrl || '') : '')
                 ).trim();
+                if (!imageUrl && (!qModel || qModelHasImage) && optionImageUrls.length === 0) {
+                    imageUrl = extractSceneRemoteImageUrls(cocosScene)[0] || '';
+                }
 
                 const modelPlain = modelText.replace(/\[([^\]]+)\]/g, '$1');
                 const longPassages = stemTexts.filter(t => t.length >= 60 && (!modelPlain || !modelPlain.includes(t)));
@@ -2392,10 +2599,13 @@
                 if (!audioUrl && /(listen|nghe|audio|sound|recording)/i.test(qPrompt) && IOE.state.lastMediaAudioUrl && (Date.now() - (IOE.state.lastMediaAudioAt || 0) < 25000)) {
                     audioUrl = IOE.state.lastMediaAudioUrl;
                 }
-                const maxInput = Number(contPart?.maxInput || 0);
+                const rawMaxInput = Number(contPart?.maxInput || 0);
+                const maxInput = (rawMaxInput > 0 && rawMaxInput < 18) ? rawMaxInput : 0;
 
+                const optStrings = optBtns.map(b => b.text);
                 const qId = qModel?.questionId ?? null;
-                const qKey = String(qId || `${qPrompt.slice(0, 96)}#${qPrompt.slice(-64)}:${qPrompt.length}`);
+                const mediaSig = `${audioUrl.slice(-36)}|${imageUrl.slice(-36)}|${optionImageUrls.join(',').slice(-48)}`;
+                const qKey = String(qId || `${qPrompt.slice(0, 72)}#${qPrompt.slice(-48)}:${qPrompt.length}|${optStrings.join('/').slice(0, 64)}|${mediaSig}`);
 
                 // Anti-double-click cooldown during transition animation for the same question
                 const cooldownMs = IOE.featureConfigs?.questionMode === 'turbo' ? 700 : 2200;
@@ -2408,7 +2618,6 @@
                     IOE.state.questStartedAt = Date.now();
                 }
 
-                const optStrings = optBtns.map(b => b.text);
                 const displayOptions = optBtns.map(b => fmtEmph(b.rawText || b.text) || b.text);
                 const isBlankTask = maxInput > 0 || (typeof textComp?.inputTxt === 'string' && optBtns.length === 0);
                 const meta = await IOE.question?.solveQuestion(

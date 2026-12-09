@@ -71,13 +71,14 @@
 
     function getElRichText(el) {
         if (!el) return '';
+        const dec = IOE.question?.decodeHtmlEntities || ((s) => String(s || ''));
         try {
             if (el.querySelector && el.querySelector('u, [style*="underline"]')) {
                 const fmt = IOE.question?.preserveEmphasisText;
                 if (fmt) return fmt(el.innerHTML);
             }
         } catch (e) {}
-        return (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+        return dec((el.innerText || el.textContent || '')).replace(/\s+/g, ' ').trim();
     }
 
     function getEditableInputs(root) {
@@ -293,7 +294,8 @@
                 const taskHint = isDomReorder ? 'reorder' : (isMultiBlankInputs ? 'multiblank' : (inputs.length > 0 && !options.length ? 'blank' : ''));
 
                 const rawDomId = qEl?.dataset?.id || (qEl?.id && !/^(question|exam|quiz|root|content|title)/i.test(qEl.id) ? qEl.id : '');
-                const qKey = `${rawDomId || 'dom'}::${qText.slice(0, 72)}#${qText.slice(-48)}:${taskOpts.join('|').slice(0, 64)}`;
+                const domMediaSig = `${media.audioUrl.slice(-36)}|${media.imageUrl.slice(-36)}|${(media.optionImageUrls || []).join(',').slice(-48)}`;
+                const qKey = `${rawDomId || 'dom'}::${qText.slice(0, 72)}#${qText.slice(-48)}:${taskOpts.join('|').slice(0, 64)}|${domMediaSig}`;
 
                 const cooldownMs = IOE.featureConfigs?.questionMode === 'turbo' ? 700 : 2200;
                 if (!forceRun && IOE.state.lastAnsweredQuestKey === qKey && (Date.now() - (IOE.state.lastAnsweredAt || 0)) < cooldownMs) {
@@ -364,15 +366,22 @@
     function setSelectValue(sel, targetAns) {
         if (!sel || sel.tagName !== 'SELECT') return false;
         const cleanAns = stripPrefix(targetAns).toLowerCase();
+        const noDotAns = cleanAns.replace(/[.!?;:,]+$/, '').trim();
         const opts = Array.from(sel.options);
         let matched = opts.find(o => stripPrefix(o.textContent || o.value || '').toLowerCase() === cleanAns);
-        if (!matched && cleanAns.length >= 2) {
-            matched = opts.find(o => stripPrefix(o.textContent || o.value || '').toLowerCase().includes(cleanAns));
+        if (!matched && noDotAns) {
+            matched = opts.find(o => stripPrefix(o.textContent || o.value || '').toLowerCase().replace(/[.!?;:,]+$/, '').trim() === noDotAns);
         }
         if (!matched && /^[a-d]\.?$/i.test(String(targetAns).trim())) {
             const validOpts = opts.filter(o => o.value && !/^(--|chọn|select)/i.test((o.textContent || '').trim()));
             const idx = String(targetAns).trim().toLowerCase().charCodeAt(0) - 97;
             if (validOpts[idx]) matched = validOpts[idx];
+        }
+        if (!matched && noDotAns.length >= 2) {
+            const esc = noDotAns.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const rx = new RegExp(`(?:^|\\b)${esc}(?:\\b|$)`, 'i');
+            const wbHits = opts.filter(o => rx.test(stripPrefix(o.textContent || o.value || '')));
+            if (wbHits.length === 1) matched = wbHits[0];
         }
         if (!matched) return false;
         const desc = Object.getOwnPropertyDescriptor(win.HTMLSelectElement?.prototype || HTMLSelectElement.prototype, 'value');
@@ -385,7 +394,8 @@
     }
 
     function stripPrefix(s) {
-        return String(s || '').replace(/^[A-D]\s*[.:)\]]\s*/, '').replace(/\[([^\]]+)\]/g, '$1').trim();
+        const dec = IOE.question?.decodeHtmlEntities || ((x) => String(x || ''));
+        return dec(String(s || '')).replace(/^[A-D]\s*[.:)\]]\s*/, '').replace(/\[([^\]]+)\]/g, '$1').trim();
     }
 
     function fillAnswer(ans, area = null, meta = null) {
@@ -477,16 +487,25 @@
                 .filter(el => isElVisible(el) && el.tagName !== 'A' && !isActionChromeText(el.innerText || el.textContent));
         }
         if (choices.length > 0) {
+            const noDotAns = cleanAns.replace(/[.!?;:,]+$/, '').trim();
             // Pass 1: exact text match
             let matched = choices.find(c => {
                 const ct = stripPrefix(c.innerText || c.textContent || c.value || '').toLowerCase();
                 return ct && ct === cleanAns;
             });
+            // Pass 1B: trailing-punctuation-tolerant exact match
+            if (!matched && noDotAns) {
+                matched = choices.find(c => {
+                    const ct = stripPrefix(c.innerText || c.textContent || c.value || '').toLowerCase().replace(/[.!?;:,]+$/, '').trim();
+                    return ct && ct === noDotAns;
+                });
+            }
             // Pass 2: word-boundary match (>= 2 chars)
-            if (!matched && cleanAns.length >= 2) {
-                const esc = cleanAns.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                const rx = new RegExp(`(^|\\s)${esc}(\\s|$)`, 'i');
-                matched = choices.find(c => rx.test(stripPrefix(c.innerText || c.textContent || c.value || '')));
+            if (!matched && noDotAns.length >= 2) {
+                const esc = noDotAns.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                const rx = new RegExp(`(?:^|\\b)${esc}(?:\\b|$)`, 'i');
+                const wbHits = choices.filter(c => rx.test(stripPrefix(c.innerText || c.textContent || c.value || '')));
+                if (wbHits.length === 1) matched = wbHits[0];
             }
             // Pass 3: explicit letter A/B/C/D
             if (!matched && /^[a-d]\.?$/.test(normAns)) {
