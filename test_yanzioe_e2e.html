@@ -2307,8 +2307,55 @@
                 log('74. Web DOM fillAnswerHuman types progressively ("s"->"su"->"sun") with real keydown/input events for anti-scan',
                     ok74 === true && domSteps74.filter(Boolean).join('|') === 's|su|sun' && domKeys74 === 3);
 
+                // Test 75: Retired Groq models (llama-3.1-8b-instant, llama-4-maverick) never called; 404 dead-model blacklist + >6 live discovery + failed_generation recovery
+                window.IOE.state.correctAnswers.clear();
+                const prevKey75 = window.IOE.featureConfigs.apiKey;
+                const prevFetch75 = window.fetch;
+                const calledModels75 = [];
+                let q2Calls75 = 0;
+                let inSecondQ75 = false;
+                window.IOE.featureConfigs.apiKey = 'gsk_test_groq_fix_75';
+                window.fetch = async (url, opts) => {
+                    const u = String(url);
+                    if (u.endsWith('/models')) {
+                        return {
+                            ok: true, status: 200,
+                            text: async () => JSON.stringify({
+                                data: [
+                                    { id: 'openai/gpt-oss-120b', active: true },
+                                    { id: 'llama-3.3-70b-versatile', active: true },
+                                    { id: 'meta-llama/llama-4-scout-17b-16e-instruct', active: true },
+                                    { id: 'openai/gpt-oss-20b', active: true },
+                                    { id: 'qwen/qwen3-32b', active: true },
+                                    { id: 'allam-2-7b', active: true },
+                                    { id: 'groq-fresh-2026', active: true }
+                                ]
+                            })
+                        };
+                    }
+                    const body = JSON.parse(opts?.body || '{}');
+                    calledModels75.push(body.model);
+                    if (inSecondQ75) q2Calls75++;
+                    if (body.model === 'groq-fresh-2026') {
+                        if (!inSecondQ75) {
+                            return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content: JSON.stringify({ reason: 'ok', index: 0, answer: 'Hanoi' }) } }] }) };
+                        }
+                        // Simulate Groq HTTP 400 json_validate_failed carrying valid JSON in error.failed_generation
+                        return { ok: false, status: 400, text: async () => JSON.stringify({ error: { code: 'json_validate_failed', failed_generation: '{"reason":"fg","index":1,"answer":"Hue"}' } }) };
+                    }
+                    return { ok: false, status: 404, text: async () => JSON.stringify({ error: { message: `The model \`${body.model}\` does not exist` } }) };
+                };
+                const r75a = await window.IOE.question.solveQuestion('q_groq_75a', 'Capital of Vietnam?', ['Hanoi', 'Saigon']);
+                inSecondQ75 = true;
+                const r75b = await window.IOE.question.solveQuestion('q_groq_75b', 'Old imperial city of Vietnam?', ['Hanoi', 'Hue']);
+                window.fetch = prevFetch75;
+                window.IOE.featureConfigs.apiKey = prevKey75;
+                const noRetired75 = !calledModels75.includes('llama-3.1-8b-instant') && !calledModels75.includes('meta-llama/llama-4-maverick-17b-128e-instruct');
+                log('75. Removes retired Groq models (llama-3.1-8b-instant/maverick), blacklists 404s per-key, discovers >6 live models & recovers failed_generation',
+                    noRetired75 && r75a?.answer === 'Hanoi' && q2Calls75 === 1 && r75b?.answer === 'Hue');
+
                 // Final summary
-                const allPassed = failCount === 0 && passCount >= 76;
+                const allPassed = failCount === 0 && passCount >= 77;
                 document.title = allPassed ? 'YANZIOE_E2E_PASSED' : 'YANZIOE_E2E_FAILED';
                 log(`\n🎉 SUMMARY: ${passCount} PASSED, ${failCount} FAILS. STATUS: ${document.title}`, allPassed);
             } catch (err) {

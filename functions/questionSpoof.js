@@ -672,7 +672,23 @@
     /* ================= 4. TIER 2: AI SOLVER (AUTO-DISCOVERING GEMINI / GROQ / OPENROUTER) ================= */
     let lastAiError = '';
     const discoveredModelsCache = new Map();
+    const deadModelsSet = new Set();
     const mediaBase64Cache = new Map();
+
+    function deadModelKey(provider, apiKey, model) {
+        return `${provider}:${String(apiKey || '').slice(0, 10)}:${model}`;
+    }
+
+    function markModelDead(provider, apiKey, model, cacheKey = '') {
+        if (!provider || !model) return;
+        deadModelsSet.add(deadModelKey(provider, apiKey, model));
+        if (cacheKey) {
+            const c = discoveredModelsCache.get(cacheKey);
+            if (c && Array.isArray(c.models)) {
+                c.models = c.models.filter(m => m !== model);
+            }
+        }
+    }
 
     function stripReasoningTags(txt) {
         return String(txt || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
@@ -702,10 +718,13 @@
         }
     }
 
-    async function discoverLiveModels(provider, apiKey) {
+    async function discoverLiveModels(provider, apiKey, forceRefresh = false) {
         const cacheKey = `${provider}:${String(apiKey || '').slice(0, 10)}`;
         const cached = discoveredModelsCache.get(cacheKey);
-        if (cached && (Date.now() - cached.ts < 600000)) return cached.models;
+        if (!forceRefresh && cached && (Date.now() - cached.ts < 600000)) {
+            const aliveCached = cached.models.filter(m => !deadModelsSet.has(deadModelKey(provider, apiKey, m)));
+            if (aliveCached.length > 0) return aliveCached;
+        }
 
         let found = [];
         try {
@@ -716,19 +735,23 @@
                     found = (j.models || [])
                         .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
                         .map(m => String(m.name || '').replace(/^models\//, ''))
-                        .filter(n => /flash/i.test(n) && !/(tts|live|image|audio|embedding|vision|thinking)/i.test(n))
+                        .filter(n => /flash|pro/i.test(n) && !/(tts|live|image|audio|embedding|vision|thinking|aqa|bison|gecko)/i.test(n))
                         .sort((a, b) => b.localeCompare(a))
-                        .slice(0, 6);
+                        .slice(0, 12);
                 }
             } else if (provider === 'groq') {
                 const r = await extRequestJson('https://api.groq.com/openai/v1/models', 'GET', { 'Authorization': `Bearer ${apiKey}` }, null, 8000);
                 if (r?.ok && r.text) {
                     const j = origJsonParse(r.text);
                     const allIds = (j.data || [])
+                        .filter(m => m && m.active !== false)
                         .map(m => String(m.id || ''))
-                        .filter(id => id && !/(whisper|tts|guard|safeguard|orpheus|embed)/i.test(id));
-                    const prio = (id) => (/llama-3\.3|llama-4-scout|gpt-oss-120b/.test(id) ? 0 : /gpt-oss|qwen|llama-3/.test(id) ? 1 : 2);
-                    found = allIds.sort((a, b) => prio(a) - prio(b)).slice(0, 6);
+                        .filter(id => id && !/(whisper|tts|guard|safeguard|orpheus|embed|playai|moderation|prompt-guard|audio)/i.test(id));
+                    const prio = (id) => (
+                        /gpt-oss-120b|llama-3\.3-70b|llama-4-scout/i.test(id) ? 0 :
+                        /gpt-oss|qwen|kimi|llama-4|compound/i.test(id) ? 1 : 2
+                    );
+                    found = allIds.sort((a, b) => prio(a) - prio(b)).slice(0, 18);
                 }
             } else if (provider === 'openrouter') {
                 const r = await extRequestJson('https://openrouter.ai/api/v1/models', 'GET', {}, null, 8000);
@@ -737,11 +760,24 @@
                     found = (j.data || [])
                         .map(m => String(m.id || ''))
                         .filter(id => id.endsWith(':free') && !/(embed|whisper|tts)/i.test(id))
-                        .slice(0, 6);
+                        .slice(0, 14);
+                }
+            } else if (provider === 'cerebras' || provider === 'deepseek' || provider === 'nvidia') {
+                const mUrl = provider === 'cerebras'
+                    ? 'https://api.cerebras.ai/v1/models'
+                    : (provider === 'deepseek' ? 'https://api.deepseek.com/v1/models' : 'https://integrate.api.nvidia.com/v1/models');
+                const r = await extRequestJson(mUrl, 'GET', { 'Authorization': `Bearer ${apiKey}` }, null, 8000);
+                if (r?.ok && r.text) {
+                    const j = origJsonParse(r.text);
+                    found = (j.data || [])
+                        .map(m => String(m.id || ''))
+                        .filter(id => id && !/(embed|whisper|tts|guard|audio)/i.test(id))
+                        .slice(0, 12);
                 }
             }
         } catch (e) {}
 
+        found = found.filter(m => !deadModelsSet.has(deadModelKey(provider, apiKey, m)));
         if (found.length > 0) {
             discoveredModelsCache.set(cacheKey, { ts: Date.now(), models: found });
         }
@@ -821,6 +857,10 @@
                                 if (/responseMimeType|json/i.test(r.text || '')) wantJson = false;
                                 continue;
                             }
+                            if (r.status === 404) {
+                                markModelDead('gemini', apiKey, m, cacheKey);
+                                break;
+                            }
                             if (r.status === 401 || r.status === 403 || (r.status === 400 && /API key/i.test(r.text || ''))) {
                                 authFatal = true;
                                 break;
@@ -836,11 +876,11 @@
             return { txt: null, authFatal };
         }
 
-        const first = await tryList(initialModels);
+        const first = await tryList(initialModels.filter(m => !deadModelsSet.has(deadModelKey('gemini', apiKey, m))));
         if (first.txt) return first.txt;
         if (!first.authFatal) {
-            const live = await discoverLiveModels('gemini', apiKey);
-            const unseen = live.filter(m => !initialModels.includes(m));
+            const live = await discoverLiveModels('gemini', apiKey, true);
+            const unseen = live.filter(m => !initialModels.includes(m) && !deadModelsSet.has(deadModelKey('gemini', apiKey, m)));
             if (unseen.length > 0) {
                 const retry = await tryList(unseen);
                 if (retry.txt) return retry.txt;
@@ -852,20 +892,31 @@
     async function callOpenAiCompat(endpoint, apiKey, defaultModels, prompt, useJsonFormat = true, providerTag = 'groq', imageDataUrls = []) {
         const hasImages = Array.isArray(imageDataUrls) && imageDataUrls.length > 0;
         const cacheKey = `${providerTag}${hasImages ? ':vl' : ''}:${String(apiKey || '').slice(0, 10)}`;
-        const initialModels = discoveredModelsCache.get(cacheKey)?.models || defaultModels;
+        const rawInitial = discoveredModelsCache.get(cacheKey)?.models || defaultModels;
+        let initialModels = rawInitial.filter(m => !deadModelsSet.has(deadModelKey(providerTag, apiKey, m)));
+        if (initialModels.length === 0) {
+            initialModels = await discoverLiveModels(providerTag, apiKey, true);
+            if (initialModels.length === 0) initialModels = defaultModels.slice();
+        }
 
-        const msgContent = hasImages
-            ? [{ type: 'text', text: prompt }, ...imageDataUrls.map(u => ({ type: 'image_url', image_url: { url: u } }))]
-            : prompt;
+        const triedModels = new Set();
+        let sawRateLimit = false;
+        let bestErr = '';
 
         async function tryList(models) {
             let authFatal = false;
             for (const model of models) {
-                let wantJson = useJsonFormat && !/gemma|free/i.test(model);
+                if (triedModels.has(model) || deadModelsSet.has(deadModelKey(providerTag, apiKey, model))) continue;
+                triedModels.add(model);
+                let wantJson = useJsonFormat && !/gemma|free|compound/i.test(model);
                 let useSys = !/gemma/i.test(model);
+                let useImgs = hasImages;
                 let retried429 = false;
-                for (let pass = 0; pass < 3; pass++) {
+                for (let pass = 0; pass < 4; pass++) {
                     try {
+                        const msgContent = useImgs
+                            ? [{ type: 'text', text: prompt }, ...imageDataUrls.map(u => ({ type: 'image_url', image_url: { url: u } }))]
+                            : prompt;
                         const msgs = useSys
                             ? [{ role: 'system', content: IOE_SYSTEM_INSTRUCTION }, { role: 'user', content: msgContent }]
                             : [{ role: 'user', content: msgContent }];
@@ -889,21 +940,55 @@
                                 return { txt };
                             }
                         } else if (r) {
-                            lastAiError = `${model}: HTTP ${r.status} ${(r.text || r.error || '').slice(0, 140)}`;
-                            if ((r.status === 429 || r.status === 503) && !retried429 && !/8b|instant/i.test(model)) {
-                                retried429 = true;
-                                await IOE.delay?.(1000);
-                                continue;
+                            const rawErrTxt = String(r.text || r.error || '');
+                            const errMsg = `${model}: HTTP ${r.status} ${rawErrTxt.slice(0, 140)}`;
+                            const isDeadModel = r.status === 404 || (r.status === 400 && /decommissioned|does not exist|model_not_found|no longer supported|not found/i.test(rawErrTxt));
+                            if (isDeadModel) {
+                                markModelDead(providerTag, apiKey, model, cacheKey);
+                                if (!bestErr) bestErr = errMsg;
+                                break;
                             }
-                            if (r.status === 400 && (wantJson || useSys) && /response_format|json|system/i.test(r.text || '')) {
-                                if (/system/i.test(r.text || '')) useSys = false;
-                                if (/response_format|json/i.test(r.text || '')) wantJson = false;
-                                continue;
+                            if (r.status === 429 || r.status === 503) {
+                                sawRateLimit = true;
+                                bestErr = errMsg;
+                                if (!retried429 && !/8b|instant/i.test(model)) {
+                                    retried429 = true;
+                                    await IOE.delay?.(1000);
+                                    continue;
+                                }
+                                break;
                             }
+                            if (r.status === 400) {
+                                // Groq json_validate_failed often embeds the generated JSON inside error.failed_generation
+                                if (/failed_generation/i.test(rawErrTxt)) {
+                                    try {
+                                        const ej = origJsonParse(rawErrTxt);
+                                        const fg = stripReasoningTags(ej?.error?.failed_generation || '');
+                                        if (fg && fg.includes('{') && fg.includes('}')) {
+                                            lastAiError = '';
+                                            lastUsedModelName = model;
+                                            return { txt: fg };
+                                        }
+                                    } catch (e) {}
+                                }
+                                if (useImgs && /vision|image|multimodal|content must be a string|not support/i.test(rawErrTxt)) {
+                                    useImgs = false;
+                                    continue;
+                                }
+                                if (wantJson && /response_format|json|json_validate_failed|failed_generation|unsupported|reasoning/i.test(rawErrTxt)) {
+                                    wantJson = false;
+                                    continue;
+                                }
+                                if (useSys && /system|developer/i.test(rawErrTxt)) {
+                                    useSys = false;
+                                    continue;
+                                }
+                            }
+                            bestErr = errMsg;
                             if (r.status === 401 || r.status === 403) { authFatal = true; break; }
                         }
                     } catch (e) {
-                        lastAiError = `${model}: ${e?.message || e}`;
+                        bestErr = `${model}: ${e?.message || e}`;
                     }
                     break;
                 }
@@ -915,13 +1000,16 @@
         const first = await tryList(initialModels);
         if (first.txt) return first.txt;
         if (!first.authFatal) {
-            const live = await discoverLiveModels(providerTag, apiKey);
-            const unseen = live.filter(m => !initialModels.includes(m));
+            const live = await discoverLiveModels(providerTag, apiKey, true);
+            const unseen = live.filter(m => !triedModels.has(m) && !deadModelsSet.has(deadModelKey(providerTag, apiKey, m)));
             if (unseen.length > 0) {
                 const retry = await tryList(unseen);
                 if (retry.txt) return retry.txt;
             }
         }
+        lastAiError = sawRateLimit
+            ? `Hết lượt gọi ${providerTag.toUpperCase()} tạm thời (HTTP 429) — chờ vài giây hoặc bật chế độ Chậm+`
+            : (bestErr || lastAiError);
         return null;
     }
 
@@ -1059,8 +1147,8 @@
         if (provider === 'groq') {
             const hasImgs = Array.isArray(imageDataUrls) && imageDataUrls.length > 0;
             const groqModels = hasImgs
-                ? ['meta-llama/llama-4-maverick-17b-128e-instruct', 'meta-llama/llama-4-scout-17b-16e-instruct', 'llama-3.3-70b-versatile']
-                : ['openai/gpt-oss-120b', 'llama-3.3-70b-versatile', 'qwen/qwen3-32b', 'meta-llama/llama-4-maverick-17b-128e-instruct', 'llama-3.1-8b-instant'];
+                ? ['meta-llama/llama-4-scout-17b-16e-instruct', 'openai/gpt-oss-120b', 'llama-3.3-70b-versatile']
+                : ['openai/gpt-oss-120b', 'llama-3.3-70b-versatile', 'meta-llama/llama-4-scout-17b-16e-instruct', 'openai/gpt-oss-20b', 'qwen/qwen3-32b'];
             return await callOpenAiCompat('https://api.groq.com/openai/v1/chat/completions', apiKey, groqModels, prompt, true, 'groq', imageDataUrls);
         }
         if (provider === 'deepseek') {
