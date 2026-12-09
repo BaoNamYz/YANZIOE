@@ -37,6 +37,12 @@
                     Object.assign(IOE.featureConfigs, parsed.configs);
                     if (savedApiKey && savedApiKey.trim().length > 5 && !bestKey) bestKey = savedApiKey.trim();
                 }
+                // Upgrade legacy sluggish default (2800ms / 95ms) to crisp v1.3.9 safe preset without touching custom configs
+                if (IOE.featureConfigs.speedPreset === 'safe' &&
+                    Number(IOE.featureConfigs.solveDelayMs) === 2800 &&
+                    Number(IOE.featureConfigs.fillDelayMs) === 95) {
+                    IOE.pacing?.applySpeedPreset?.('safe');
+                }
             }
         } catch (e) {}
 
@@ -74,6 +80,11 @@
                     Object.assign(IOE.featureConfigs, parsed.configs);
                     if (k && k.length > 5 && !(IOE.featureConfigs.apiKey || '').trim()) {
                         IOE.featureConfigs.apiKey = k;
+                    }
+                    if (IOE.featureConfigs.speedPreset === 'safe' &&
+                        Number(IOE.featureConfigs.solveDelayMs) === 2800 &&
+                        Number(IOE.featureConfigs.fillDelayMs) === 95) {
+                        IOE.pacing?.applySpeedPreset?.('safe');
                     }
                 }
             }
@@ -352,18 +363,18 @@
 
                         <div style="font-size:10.8px;color:#94a3b8;margin-top:7px;margin-bottom:2px;display:flex;justify-content:space-between;">
                             <span>⏱ Tốc độ giải (chờ/câu):</span>
-                            <strong id="yanz-delay-val" style="color:#38bdf8;">${((IOE.featureConfigs?.solveDelayMs ?? IOE.featureConfigs?.autoDelay ?? 2800) / 1000).toFixed(1)}s</strong>
+                            <strong id="yanz-delay-val" style="color:#38bdf8;">${((IOE.featureConfigs?.solveDelayMs ?? IOE.featureConfigs?.autoDelay ?? 1800) / 1000).toFixed(1)}s</strong>
                         </div>
-                        <input type="range" id="yanz-rng-delay" min="300" max="10000" step="100" value="${IOE.featureConfigs?.solveDelayMs ?? IOE.featureConfigs?.autoDelay ?? 2800}" style="width:100%;accent-color:#38bdf8;cursor:pointer;">
+                        <input type="range" id="yanz-rng-delay" min="100" max="10000" step="100" value="${IOE.featureConfigs?.solveDelayMs ?? IOE.featureConfigs?.autoDelay ?? 1800}" style="width:100%;accent-color:#38bdf8;cursor:pointer;">
                         <div style="display:flex;justify-content:space-between;font-size:9.3px;color:#64748b;margin-top:-2px;">
-                            <span>Nhanh (0.3s)</span><span id="yanz-solve-desc" style="color:#7dd3fc;">Chuẩn chống quét</span><span>Chậm (10s)</span>
+                            <span>Nhanh (0.1s)</span><span id="yanz-solve-desc" style="color:#7dd3fc;">Chuẩn chống quét</span><span>Chậm (10s)</span>
                         </div>
 
                         <div style="font-size:10.8px;color:#94a3b8;margin-top:8px;margin-bottom:2px;display:flex;justify-content:space-between;">
                             <span>⌨️ Tốc độ điền / gõ phím:</span>
-                            <strong id="yanz-fill-val" style="color:#4ade80;">${Number(IOE.featureConfigs?.fillDelayMs ?? 95)}ms</strong>
+                            <strong id="yanz-fill-val" style="color:#4ade80;">${Number(IOE.featureConfigs?.fillDelayMs ?? 55)}ms</strong>
                         </div>
-                        <input type="range" id="yanz-rng-fill" min="0" max="350" step="5" value="${Number(IOE.featureConfigs?.fillDelayMs ?? 95)}" style="width:100%;accent-color:#4ade80;cursor:pointer;">
+                        <input type="range" id="yanz-rng-fill" min="0" max="350" step="5" value="${Number(IOE.featureConfigs?.fillDelayMs ?? 55)}" style="width:100%;accent-color:#4ade80;cursor:pointer;">
                         <div style="display:flex;justify-content:space-between;font-size:9.3px;color:#64748b;margin-top:-2px;">
                             <span>Tức thì (0ms)</span><span id="yanz-fill-desc" style="color:#86efac;">Gõ tự nhiên</span><span>Chậm (350ms)</span>
                         </div>
@@ -371,7 +382,8 @@
 
                     <div style="font-size:11px;color:#94a3b8;margin-top:8px;margin-bottom:3px;">Chế độ hoạt động:</div>
                     <select id="yanz-sel-mode" class="yanz-input" style="cursor:pointer;padding:5px;">
-                        <option value="stealth" ${IOE.featureConfigs?.questionMode === 'stealth' ? 'selected' : ''}>🕵️ Stealth (Kiểm 2-3 lượt + Trễ tự nhiên)</option>
+                        <option value="stealth" ${IOE.featureConfigs?.questionMode === 'stealth' ? 'selected' : ''}>🕵️ Stealth (Kiểm câu khó + Chống quét)</option>
+                        <option value="fast" ${IOE.featureConfigs?.questionMode === 'fast' ? 'selected' : ''}>🚀 Nhanh (1 lượt AI + Kiểm câu bẫy)</option>
                         <option value="turbo" ${IOE.featureConfigs?.questionMode === 'turbo' ? 'selected' : ''}>⚡ Turbo (1 lượt + Điền tức thì)</option>
                     </select>
                 </div>
@@ -628,12 +640,17 @@
             IOE.featureConfigs.questionMode = mode;
             if (mode === 'turbo') {
                 IOE.pacing?.applySpeedPreset?.('turbo');
-            } else if (IOE.featureConfigs.speedPreset === 'turbo') {
+            } else if (mode === 'fast') {
+                IOE.pacing?.applySpeedPreset?.('fast');
+            } else if (IOE.featureConfigs.speedPreset === 'turbo' || IOE.featureConfigs.speedPreset === 'fast') {
                 IOE.pacing?.applySpeedPreset?.('safe');
             }
             syncUIWithState();
             saveAllConfigs();
-            IOE.toast(mode === 'turbo' ? '⚡ Chế độ Turbo (Điền tức thì)' : '🕵️ Chế độ Stealth (Chống quét + Kiểm 2-3 lượt)', 1200);
+            const msg = mode === 'turbo'
+                ? '⚡ Chế độ Turbo (1 lượt + Điền tức thì)'
+                : (mode === 'fast' ? '🚀 Chế độ Nhanh (1 lượt AI + Kiểm câu bẫy)' : '🕵️ Chế độ Stealth (Kiểm câu khó + Chống quét)');
+            IOE.toast(msg, 1200);
         });
         document.getElementById('yanz-rng-delay')?.addEventListener('input', (e) => {
             const v = parseInt(e.target.value, 10);

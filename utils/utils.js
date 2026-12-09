@@ -213,10 +213,10 @@
     }
 
     const SPEED_PRESETS = {
-        ultra_safe: { solveDelayMs: 5000, fillDelayMs: 165, questionMode: 'stealth', humanPacing: true, label: 'Siêu chống quét' },
-        safe:       { solveDelayMs: 2800, fillDelayMs: 95,  questionMode: 'stealth', humanPacing: true, label: 'Chuẩn chống quét' },
-        fast:       { solveDelayMs: 1200, fillDelayMs: 45,  questionMode: 'stealth', humanPacing: true, label: 'Nhanh vừa' },
-        turbo:      { solveDelayMs: 300,  fillDelayMs: 0,   questionMode: 'turbo',   humanPacing: false, label: 'Siêu tốc Turbo' }
+        ultra_safe: { solveDelayMs: 5000, fillDelayMs: 165, questionMode: 'stealth', verifyMode: 'strict', humanPacing: true,  label: 'Siêu chống quét' },
+        safe:       { solveDelayMs: 1800, fillDelayMs: 55,  questionMode: 'stealth', verifyMode: 'smart',  humanPacing: true,  label: 'Chuẩn chống quét' },
+        fast:       { solveDelayMs: 650,  fillDelayMs: 20,  questionMode: 'fast',    verifyMode: 'traps',  humanPacing: true,  label: 'Nhanh vừa' },
+        turbo:      { solveDelayMs: 200,  fillDelayMs: 0,   questionMode: 'turbo',   verifyMode: 'off',    humanPacing: false, label: 'Siêu tốc Turbo' }
     };
 
     function humanJitter(baseMs, spread = 0.30) {
@@ -236,6 +236,7 @@
         ioeState.featureConfigs.autoDelay = p.solveDelayMs;
         ioeState.featureConfigs.fillDelayMs = p.fillDelayMs;
         ioeState.featureConfigs.questionMode = p.questionMode;
+        ioeState.featureConfigs.verifyMode = p.verifyMode || 'smart';
         ioeState.features.humanPacing = p.humanPacing;
         return p;
     }
@@ -252,36 +253,36 @@
 
     function getConfiguredSolveMs() {
         const cfg = ioeState.featureConfigs || {};
-        const raw = Number(cfg.solveDelayMs ?? cfg.autoDelay ?? 2800);
-        return Math.max(250, Math.min(12000, Number.isFinite(raw) ? raw : 2800));
+        const raw = Number(cfg.solveDelayMs ?? cfg.autoDelay ?? 1800);
+        return Math.max(100, Math.min(12000, Number.isFinite(raw) ? raw : 1800));
     }
 
     function getConfiguredFillMs() {
         const cfg = ioeState.featureConfigs || {};
-        const raw = Number(cfg.fillDelayMs ?? 95);
-        return Math.max(0, Math.min(450, Number.isFinite(raw) ? raw : 95));
+        const raw = Number(cfg.fillDelayMs ?? 55);
+        return Math.max(0, Math.min(450, Number.isFinite(raw) ? raw : 55));
     }
 
     function getSolveDelayMs(hasAudio = false, isLongPassage = false) {
         const cfg = ioeState.featureConfigs || {};
         const base = getConfiguredSolveMs();
         if (cfg.questionMode === 'turbo') {
-            return Math.max(180, Math.min(base, 500));
+            return Math.max(100, Math.min(base, 300));
         }
         if (ioeState.features?.humanPacing === false) {
-            return Math.max(220, base);
+            return Math.max(120, base);
         }
         let target = base;
-        if (hasAudio) target = Math.max(target, Math.min(base + 1200, 5200));
-        if (isLongPassage) target = Math.min(target + 700, 12000);
-        return Math.max(250, Math.round(humanJitter(target, 0.25)));
+        if (hasAudio) target = Math.min(target + Math.min(Math.round(base * 0.40), 950), 5000);
+        if (isLongPassage) target = Math.min(target + Math.min(Math.round(base * 0.25), 600), 12000);
+        return Math.max(150, Math.round(humanJitter(target, 0.22)));
     }
 
     function getFillCharDelayMs() {
         const fillMs = getConfiguredFillMs();
         if (fillMs <= 0) return 0;
         if (!isHumanPacingActive() && !ioeState.state?._forceFillDelayForTest) return 0;
-        return Math.max(8, Math.round(humanJitter(fillMs, 0.35)));
+        return Math.max(6, Math.round(humanJitter(fillMs, 0.30)));
     }
 
     function getFillActionDelayMs(kind = 'click') {
@@ -289,20 +290,20 @@
         const fillMs = getConfiguredFillMs();
         if (!pacingOn || fillMs <= 0) {
             if (kind === 'char') return 0;
-            if (kind === 'blank') return 40;
-            if (kind === 'tile') return 80;
-            if (kind === 'row') return 70;
-            if (kind === 'pair') return 110;
-            if (kind === 'submit') return 120;
-            return 70;
+            if (kind === 'blank') return 25;
+            if (kind === 'tile') return 45;
+            if (kind === 'row') return 40;
+            if (kind === 'pair') return 65;
+            if (kind === 'submit') return 65;
+            return 45;
         }
         if (kind === 'char') return getFillCharDelayMs();
-        if (kind === 'blank') return Math.round(humanJitter(Math.max(120, fillMs * 3.0), 0.30));
-        if (kind === 'tile') return Math.round(humanJitter(Math.max(140, fillMs * 3.4), 0.30));
-        if (kind === 'row') return Math.round(humanJitter(Math.max(150, fillMs * 3.6), 0.30));
-        if (kind === 'pair') return Math.round(humanJitter(Math.max(240, fillMs * 5.2), 0.30));
-        if (kind === 'submit') return Math.round(humanJitter(Math.max(140, fillMs * 2.4), 0.25));
-        return Math.round(humanJitter(Math.max(100, fillMs * 2.0), 0.25));
+        if (kind === 'blank') return Math.round(humanJitter(Math.max(75, fillMs * 2.2), 0.25));
+        if (kind === 'tile') return Math.round(humanJitter(Math.max(85, fillMs * 2.4), 0.25));
+        if (kind === 'row') return Math.round(humanJitter(Math.max(85, fillMs * 2.4), 0.25));
+        if (kind === 'pair') return Math.round(humanJitter(Math.max(140, fillMs * 3.4), 0.25));
+        if (kind === 'submit') return Math.round(humanJitter(Math.max(90, fillMs * 1.8), 0.22));
+        return Math.round(humanJitter(Math.max(70, fillMs * 1.6), 0.22));
     }
 
     async function waitFillStep(kind = 'click') {
@@ -314,21 +315,21 @@
     }
 
     function getPollIntervalMs() {
-        if (ioeState.featureConfigs?.questionMode === 'turbo') return 450;
+        if (ioeState.featureConfigs?.questionMode === 'turbo') return 150;
         const base = getConfiguredSolveMs();
-        return Math.max(550, Math.min(2000, Math.round(base * 0.55)));
+        return Math.max(220, Math.min(850, Math.round(base * 0.28)));
     }
 
     function getSettleDelayMs() {
-        if (ioeState.featureConfigs?.questionMode === 'turbo') return 220;
+        if (ioeState.featureConfigs?.questionMode === 'turbo') return 90;
         const base = getConfiguredSolveMs();
-        return Math.max(350, Math.min(1800, Math.round(base * 0.35)));
+        return Math.max(160, Math.min(750, Math.round(base * 0.20)));
     }
 
     function getCooldownMs() {
-        if (ioeState.featureConfigs?.questionMode === 'turbo') return 550;
+        if (ioeState.featureConfigs?.questionMode === 'turbo') return 300;
         const base = getConfiguredSolveMs();
-        return Math.max(950, Math.min(3500, Math.round(base * 0.75)));
+        return Math.max(500, Math.min(1800, Math.round(base * 0.45)));
     }
 
     function getMinExamSeconds(totalItems = 10) {
@@ -341,8 +342,13 @@
             }
         } catch (e) {}
         const n = Math.max(1, Number(totalItems || 10));
-        const perQSec = Math.max(4.5, Math.min(8.0, getConfiguredSolveMs() / 1000 * 1.4));
-        const defaultFloor = Math.min(Math.max(34, Math.round(n * perQSec)), 140);
+        const solveMs = getConfiguredSolveMs();
+        if (solveMs <= 1000) {
+            const fastFloor = Math.min(Math.max(12, Math.round(n * 1.4)), 45);
+            return Math.max(srv > 0 ? (srv + 3) : 0, fastFloor);
+        }
+        const perQSec = Math.max(3.4, Math.min(7.0, (solveMs / 1000) * 1.4));
+        const defaultFloor = Math.min(Math.max(34, Math.round(n * perQSec)), 120);
         return Math.max(srv > 0 ? (srv + 5) : 0, defaultFloor);
     }
 
@@ -385,7 +391,7 @@
 
     let _devHarnessLicensed = false;
     const ioeState = {
-        version: '1.3.8',
+        version: '1.3.9',
         events,
         toast,
         delay,
@@ -455,11 +461,12 @@
                 return '';
             })(),
             aiProvider: 'gemini',
-            autoDelay: 2800,
-            solveDelayMs: 2800,
-            fillDelayMs: 95,
+            autoDelay: 1800,
+            solveDelayMs: 1800,
+            fillDelayMs: 55,
             speedPreset: 'safe',
-            questionMode: 'stealth'
+            questionMode: 'stealth',
+            verifyMode: 'smart'
         }
     };
 

@@ -220,6 +220,7 @@
 
     /* ================= 1. ADAPTIVE MISTAKE MEMORY ================= */
     const adaptiveMistakes = new Map();
+    const aiSolvedCache = new Map();
 
     function recordAdaptiveMistake(qId, failedAns) {
         if (!qId || !failedAns) return;
@@ -229,6 +230,10 @@
             adaptiveMistakes.set(qId, entry);
         }
         entry.wrong.add(String(failedAns).trim().toLowerCase());
+        const qIdPrefix = `|id:${String(qId)}|`;
+        for (const k of Array.from(aiSolvedCache.keys())) {
+            if (k.includes(qIdPrefix)) aiSolvedCache.delete(k);
+        }
     }
 
     function isAnswerWrong(qId, ans) {
@@ -673,10 +678,38 @@
     let lastAiError = '';
     const discoveredModelsCache = new Map();
     const deadModelsSet = new Set();
+    const modelRateLimitedUntil = new Map();
+    let lastGlobalRateLimitAt = 0;
     const mediaBase64Cache = new Map();
+    const audioTranscriptCache = new Map();
 
     function deadModelKey(provider, apiKey, model) {
         return `${provider}:${String(apiKey || '').slice(0, 10)}:${model}`;
+    }
+
+    function markModelRateLimited(provider, apiKey, model, cooldownMs = 20000) {
+        if (!provider || !model) return;
+        const now = Date.now();
+        lastGlobalRateLimitAt = now;
+        modelRateLimitedUntil.set(deadModelKey(provider, apiKey, model), now + cooldownMs);
+    }
+
+    function isModelCoolingDown(provider, apiKey, model) {
+        const until = modelRateLimitedUntil.get(deadModelKey(provider, apiKey, model)) || 0;
+        return until > Date.now();
+    }
+
+    function orderModelsByCooldown(provider, apiKey, models) {
+        const fresh = [];
+        const cooled = [];
+        const now = Date.now();
+        for (const m of models) {
+            const until = modelRateLimitedUntil.get(deadModelKey(provider, apiKey, m)) || 0;
+            if (until > now) cooled.push({ m, until });
+            else fresh.push(m);
+        }
+        cooled.sort((a, b) => a.until - b.until);
+        return [...fresh, ...cooled.map(x => x.m)];
     }
 
     function markModelDead(provider, apiKey, model, cacheKey = '') {
@@ -752,8 +785,10 @@
                         .map(m => String(m.id || ''))
                         .filter(id => id && !/(whisper|tts|guard|safeguard|orpheus|embed|playai|moderation|prompt-guard|audio)/i.test(id));
                     const prio = (id) => (
-                        /gpt-oss-120b|llama-3\.3-70b|llama-4-scout/i.test(id) ? 0 :
-                        /gpt-oss|qwen|kimi|llama-4|compound/i.test(id) ? 1 : 2
+                        /^llama-3\.3-70b/i.test(id) ? 0 :
+                        /llama-4-scout/i.test(id) ? 1 :
+                        /qwen|kimi|gpt-oss-20b|llama-4/i.test(id) ? 2 :
+                        /gpt-oss-120b|compound/i.test(id) ? 3 : 4
                     );
                     found = allIds.sort((a, b) => prio(a) - prio(b)).slice(0, 18);
                 }
@@ -801,7 +836,24 @@
 
     let lastUsedModelName = '';
 
-    async function callGeminiApi(apiKey, prompt, expectJson = true, inlineParts = []) {
+    function resolveGeminiThinkingBudget(aiOpts = {}) {
+        if (typeof aiOpts?.thinkingBudget === 'number' && Number.isFinite(aiOpts.thinkingBudget)) {
+            return Math.max(0, Math.round(aiOpts.thinkingBudget));
+        }
+        const cfg = IOE.featureConfigs || {};
+        const qMode = cfg.questionMode || 'stealth';
+        if (qMode === 'turbo') return 0;
+        if (aiOpts?.isHardQuestion || aiOpts?.isTieBreaker) {
+            if (qMode === 'fast' || cfg.speedPreset === 'fast') return 384;
+            return 2048;
+        }
+        if (qMode === 'fast' || cfg.speedPreset === 'fast' || Number(cfg.solveDelayMs ?? 1800) <= 1200) {
+            return 0;
+        }
+        return 256;
+    }
+
+    async function callGeminiApi(apiKey, prompt, expectJson = true, inlineParts = [], aiOpts = {}) {
         const cacheKey = `gemini:${String(apiKey || '').slice(0, 10)}`;
         const initialModels = discoveredModelsCache.get(cacheKey)?.models || [
             'gemini-2.5-flash',
@@ -811,20 +863,25 @@
         ];
 
         const contentParts = [{ text: prompt }, ...(Array.isArray(inlineParts) ? inlineParts : [])];
+        const targetThinkingBudget = resolveGeminiThinkingBudget(aiOpts);
+        const baseOutTokens = Math.max(512, Number(aiOpts?.maxOutputTokens || 1024));
 
         async function tryList(models) {
             let authFatal = false;
-            for (const m of models) {
+            const ordered = orderModelsByCooldown('gemini', apiKey, models);
+            for (const m of ordered) {
                 let useThinkingBudget = /gemini-2\.5|gemini-3/i.test(m);
                 let wantJson = expectJson;
                 let useSysInst = true;
-                let retried429 = false;
                 for (let pass = 0; pass < 3; pass++) {
                     try {
                         const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${encodeURIComponent(apiKey)}`;
-                        const genCfg = { temperature: 0, maxOutputTokens: 8192 };
+                        const outTokens = (useThinkingBudget && targetThinkingBudget > 0)
+                            ? Math.max(baseOutTokens, targetThinkingBudget + 1024)
+                            : baseOutTokens;
+                        const genCfg = { temperature: 0, maxOutputTokens: outTokens };
                         if (wantJson) genCfg.responseMimeType = 'application/json';
-                        if (useThinkingBudget) genCfg.thinkingConfig = { thinkingBudget: 2048 };
+                        if (useThinkingBudget) genCfg.thinkingConfig = { thinkingBudget: targetThinkingBudget };
                         const reqBody = {
                             contents: [{ parts: contentParts }],
                             generationConfig: genCfg
@@ -832,7 +889,7 @@
                         if (useSysInst) {
                             reqBody.systemInstruction = { parts: [{ text: IOE_SYSTEM_INSTRUCTION }] };
                         }
-                        const r = await extRequestJson(endpoint, 'POST', { 'Content-Type': 'application/json' }, reqBody, 26000);
+                        const r = await extRequestJson(endpoint, 'POST', { 'Content-Type': 'application/json' }, reqBody, 22000);
 
                         if (r && r.ok && r.text) {
                             const j = origJsonParse(r.text);
@@ -850,10 +907,9 @@
                             }
                         } else if (r) {
                             lastAiError = `Gemini ${m}: HTTP ${r.status} ${(r.text || r.error || '').slice(0, 140)}`;
-                            if ((r.status === 429 || r.status === 503) && !retried429 && !/lite/i.test(m)) {
-                                retried429 = true;
-                                await IOE.delay?.(1200);
-                                continue;
+                            if (r.status === 429 || r.status === 503) {
+                                markModelRateLimited('gemini', apiKey, m, 18000);
+                                break;
                             }
                             if (r.status === 400 && (useThinkingBudget || wantJson || useSysInst) && /thinkingConfig|responseMimeType|systemInstruction|json/i.test(r.text || '')) {
                                 if (/systemInstruction/i.test(r.text || '')) useSysInst = false;
@@ -893,7 +949,7 @@
         return null;
     }
 
-    async function callOpenAiCompat(endpoint, apiKey, defaultModels, prompt, useJsonFormat = true, providerTag = 'groq', imageDataUrls = []) {
+    async function callOpenAiCompat(endpoint, apiKey, defaultModels, prompt, useJsonFormat = true, providerTag = 'groq', imageDataUrls = [], aiOpts = {}) {
         const hasImages = Array.isArray(imageDataUrls) && imageDataUrls.length > 0;
         const cacheKey = `${providerTag}${hasImages ? ':vl' : ''}:${String(apiKey || '').slice(0, 10)}`;
         const rawInitial = discoveredModelsCache.get(cacheKey)?.models || defaultModels;
@@ -906,16 +962,18 @@
         const triedModels = new Set();
         let sawRateLimit = false;
         let bestErr = '';
+        const baseMaxTokens = Math.max(384, Number(aiOpts?.maxOutputTokens || 512));
 
         async function tryList(models) {
             let authFatal = false;
-            for (const model of models) {
+            const ordered = orderModelsByCooldown(providerTag, apiKey, models);
+            for (const model of ordered) {
                 if (triedModels.has(model) || deadModelsSet.has(deadModelKey(providerTag, apiKey, model))) continue;
                 triedModels.add(model);
+                const isReasoningModel = /gpt-oss|deepseek-r1|qwen3/i.test(model);
                 let wantJson = useJsonFormat && !/gemma|free|compound/i.test(model);
                 let useSys = !/gemma/i.test(model);
                 let useImgs = hasImages;
-                let retried429 = false;
                 for (let pass = 0; pass < 4; pass++) {
                     try {
                         const msgContent = useImgs
@@ -924,12 +982,17 @@
                         const msgs = useSys
                             ? [{ role: 'system', content: IOE_SYSTEM_INSTRUCTION }, { role: 'user', content: msgContent }]
                             : [{ role: 'user', content: msgContent }];
-                        const bodyObj = { model, messages: msgs, temperature: 0 };
+                        const bodyObj = {
+                            model,
+                            messages: msgs,
+                            temperature: 0,
+                            max_tokens: isReasoningModel ? Math.max(baseMaxTokens, 1536) : baseMaxTokens
+                        };
                         if (wantJson) bodyObj.response_format = { type: 'json_object' };
                         const r = await extRequestJson(endpoint, 'POST', {
                             'Content-Type': 'application/json',
                             'Authorization': `Bearer ${apiKey}`
-                        }, bodyObj, 24000);
+                        }, bodyObj, 20000);
 
                         if (r && r.ok && r.text) {
                             const j = origJsonParse(r.text);
@@ -955,11 +1018,8 @@
                             if (r.status === 429 || r.status === 503) {
                                 sawRateLimit = true;
                                 bestErr = errMsg;
-                                if (!retried429 && !/8b|instant/i.test(model)) {
-                                    retried429 = true;
-                                    await IOE.delay?.(1000);
-                                    continue;
-                                }
+                                // Instant 0ms failover to next fast model + 20s cooldown on rate-limited model
+                                markModelRateLimited(providerTag, apiKey, model, 20000);
                                 break;
                             }
                             if (r.status === 400) {
@@ -1118,10 +1178,15 @@
         return null;
     }
 
-    async function transcribeAudioWithGroq(apiKey, audioBase64, whisperPrompt = '') {
+    async function transcribeAudioWithGroq(apiKey, audioBase64, whisperPrompt = '', cacheUrl = '') {
         if (!audioBase64 || !IOE.net?.requestExternal) return '';
+        const cacheKey = cacheUrl ? resolveAbsoluteMediaUrl(cacheUrl) : '';
+        if (cacheKey && audioTranscriptCache.has(cacheKey)) {
+            return audioTranscriptCache.get(cacheKey);
+        }
         const cleanHint = String(whisperPrompt || '').replace(/\s+/g, ' ').trim().slice(0, 220);
-        for (const wModel of ['whisper-large-v3', 'whisper-large-v3-turbo']) {
+        // whisper-large-v3-turbo is ~4x faster on Groq with virtually identical English accuracy; fallback to v3
+        for (const wModel of ['whisper-large-v3-turbo', 'whisper-large-v3']) {
             try {
                 const r = await IOE.net.requestExternal('https://api.groq.com/openai/v1/audio/transcriptions', {
                     method: 'POST',
@@ -1129,48 +1194,57 @@
                     multipartAudioBase64: audioBase64,
                     whisperModel: wModel,
                     whisperPrompt: cleanHint,
-                    timeoutMs: 18000
+                    timeoutMs: 16000
                 });
                 if (r?.ok && r.text) {
                     const j = origJsonParse(r.text);
                     const tr = String(j?.text || '').trim();
-                    if (tr) return tr;
+                    if (tr) {
+                        if (cacheKey) {
+                            if (audioTranscriptCache.size >= 32) {
+                                audioTranscriptCache.delete(audioTranscriptCache.keys().next().value);
+                            }
+                            audioTranscriptCache.set(cacheKey, tr);
+                        }
+                        return tr;
+                    }
                 }
             } catch (e) {}
         }
         return '';
     }
 
-    async function callAiRaw(prompt, inlineParts = [], imageDataUrls = []) {
+    async function callAiRaw(prompt, inlineParts = [], imageDataUrls = [], aiOpts = {}) {
         const apiKey = (IOE.featureConfigs?.apiKey || '').trim();
         if (!apiKey) { lastAiError = 'Chưa nhập API Key'; return null; }
         const provider = detectProvider(apiKey);
         if (provider === 'gemini') {
-            return await callGeminiApi(apiKey, prompt, true, inlineParts);
+            return await callGeminiApi(apiKey, prompt, true, inlineParts, aiOpts);
         }
         if (provider === 'groq') {
             const hasImgs = Array.isArray(imageDataUrls) && imageDataUrls.length > 0;
+            // Fastest high-accuracy instruct models first (~0.25-0.4s) before heavy CoT reasoning models (~3-6s)
             const groqModels = hasImgs
-                ? ['meta-llama/llama-4-scout-17b-16e-instruct', 'openai/gpt-oss-120b', 'llama-3.3-70b-versatile']
-                : ['openai/gpt-oss-120b', 'llama-3.3-70b-versatile', 'meta-llama/llama-4-scout-17b-16e-instruct', 'openai/gpt-oss-20b', 'qwen/qwen3-32b'];
-            return await callOpenAiCompat('https://api.groq.com/openai/v1/chat/completions', apiKey, groqModels, prompt, true, 'groq', imageDataUrls);
+                ? ['meta-llama/llama-4-scout-17b-16e-instruct', 'llama-3.3-70b-versatile', 'openai/gpt-oss-120b']
+                : ['llama-3.3-70b-versatile', 'meta-llama/llama-4-scout-17b-16e-instruct', 'qwen/qwen3-32b', 'openai/gpt-oss-20b', 'openai/gpt-oss-120b'];
+            return await callOpenAiCompat('https://api.groq.com/openai/v1/chat/completions', apiKey, groqModels, prompt, true, 'groq', imageDataUrls, aiOpts);
         }
         if (provider === 'deepseek') {
-            return await callOpenAiCompat('https://api.deepseek.com/v1/chat/completions', apiKey, ['deepseek-chat', 'deepseek-reasoner'], prompt, true, 'deepseek', imageDataUrls);
+            return await callOpenAiCompat('https://api.deepseek.com/v1/chat/completions', apiKey, ['deepseek-chat', 'deepseek-reasoner'], prompt, true, 'deepseek', imageDataUrls, aiOpts);
         }
         if (provider === 'cerebras') {
-            return await callOpenAiCompat('https://api.cerebras.ai/v1/chat/completions', apiKey, ['qwen-3-235b-a22b-instruct-2507', 'llama-3.3-70b'], prompt, true, 'cerebras', imageDataUrls);
+            return await callOpenAiCompat('https://api.cerebras.ai/v1/chat/completions', apiKey, ['llama-3.3-70b', 'qwen-3-235b-a22b-instruct-2507'], prompt, true, 'cerebras', imageDataUrls, aiOpts);
         }
         if (provider === 'nvidia') {
-            return await callOpenAiCompat('https://integrate.api.nvidia.com/v1/chat/completions', apiKey, ['deepseek-ai/deepseek-r1', 'meta/llama-3.3-70b-instruct'], prompt, true, 'nvidia', imageDataUrls);
+            return await callOpenAiCompat('https://integrate.api.nvidia.com/v1/chat/completions', apiKey, ['meta/llama-3.3-70b-instruct', 'deepseek-ai/deepseek-r1'], prompt, true, 'nvidia', imageDataUrls, aiOpts);
         }
         return await callOpenAiCompat('https://openrouter.ai/api/v1/chat/completions', apiKey, [
-            'deepseek/deepseek-r1:free',
-            'qwen/qwen3-235b-a22b:free',
             'meta-llama/llama-3.3-70b-instruct:free',
+            'qwen/qwen3-235b-a22b:free',
             'google/gemma-3-27b-it:free',
+            'deepseek/deepseek-r1:free',
             'openrouter/free'
-        ], prompt, true, 'openrouter', imageDataUrls);
+        ], prompt, true, 'openrouter', imageDataUrls, aiOpts);
     }
 
     function resolveOptionAnswer(rawAns, options = [], chosenIndex = null) {
@@ -1255,29 +1329,53 @@
         let audioTranscriptNote = '';
         let audioAttachedForGemini = false;
         let audioReady = false;
-        if (mediaOpts?.audioUrl) {
+
+        // Fetch audio (+ Groq Whisper), main image, and option images concurrently to cut media wait time
+        const whisperPrompt = `${qText} ${promptOpts.join(', ')}`.replace(/\s+/g, ' ').trim().slice(0, 220);
+        const audioTask = mediaOpts?.audioUrl ? (async () => {
             let media = await fetchMediaBase64(mediaOpts.audioUrl);
             if (!media?.base64) {
-                await IOE.delay?.(250);
+                await IOE.delay?.(160);
                 media = await fetchMediaBase64(mediaOpts.audioUrl);
             }
-            const whisperPrompt = `${qText} ${promptOpts.join(', ')}`.replace(/\s+/g, ' ').trim().slice(0, 220);
-            if (media?.base64) {
-                if (provider === 'gemini') {
-                    inlineParts.push({ inlineData: { mimeType: media.contentType || 'audio/mpeg', data: media.base64 } });
-                    audioAttachedForGemini = true;
-                    audioReady = true;
-                } else if (provider === 'groq') {
-                    let tr = await transcribeAudioWithGroq(apiKey, media.base64, whisperPrompt);
-                    if (!tr) {
-                        await IOE.delay?.(250);
-                        tr = await transcribeAudioWithGroq(apiKey, media.base64, whisperPrompt);
-                    }
-                    if (tr) {
-                        audioTranscriptNote = `\nListening Audio Transcript: "${tr}"`;
-                        audioReady = true;
-                    }
+            if (!media?.base64) return { ready: false };
+            if (provider === 'gemini') {
+                return { ready: true, geminiPart: { inlineData: { mimeType: media.contentType || 'audio/mpeg', data: media.base64 } } };
+            }
+            if (provider === 'groq') {
+                let tr = await transcribeAudioWithGroq(apiKey, media.base64, whisperPrompt, mediaOpts.audioUrl);
+                if (!tr) {
+                    await IOE.delay?.(160);
+                    tr = await transcribeAudioWithGroq(apiKey, media.base64, whisperPrompt, mediaOpts.audioUrl);
                 }
+                if (tr) return { ready: true, transcript: tr };
+            }
+            return { ready: false };
+        })() : Promise.resolve(null);
+
+        const mainImgTask = mediaOpts?.imageUrl ? (async () => {
+            let img = await fetchMediaBase64(mediaOpts.imageUrl);
+            if (!img?.base64) {
+                await IOE.delay?.(150);
+                img = await fetchMediaBase64(mediaOpts.imageUrl);
+            }
+            return img?.base64 ? img : null;
+        })() : Promise.resolve(null);
+
+        const optImgsTask = (Array.isArray(mediaOpts?.optionImageUrls) && mediaOpts.optionImageUrls.length > 0)
+            ? Promise.all(mediaOpts.optionImageUrls.slice(0, 4).map(u => u ? fetchMediaBase64(u) : null))
+            : Promise.resolve([]);
+
+        const [audioRes, mainImgRes, optImgsRes] = await Promise.all([audioTask, mainImgTask, optImgsTask]);
+
+        if (mediaOpts?.audioUrl) {
+            if (audioRes?.geminiPart) {
+                inlineParts.push(audioRes.geminiPart);
+                audioAttachedForGemini = true;
+                audioReady = true;
+            } else if (audioRes?.transcript) {
+                audioTranscriptNote = `\nListening Audio Transcript: "${audioRes.transcript}"`;
+                audioReady = true;
             }
             // Do NOT blindly guess pure listening questions if audio could not be fetched or transcribed
             if (!audioReady) {
@@ -1291,24 +1389,16 @@
                 }
             }
         }
-        if (mediaOpts?.imageUrl) {
-            let img = await fetchMediaBase64(mediaOpts.imageUrl);
-            if (!img?.base64) {
-                await IOE.delay?.(200);
-                img = await fetchMediaBase64(mediaOpts.imageUrl);
-            }
-            if (img?.base64) {
-                const mime = img.contentType || 'image/jpeg';
-                if (provider === 'gemini') {
-                    inlineParts.push({ inlineData: { mimeType: mime, data: img.base64 } });
-                } else {
-                    imageDataUrls.push(`data:${mime};base64,${img.base64}`);
-                }
+        if (mainImgRes?.base64) {
+            const mime = mainImgRes.contentType || 'image/jpeg';
+            if (provider === 'gemini') {
+                inlineParts.push({ inlineData: { mimeType: mime, data: mainImgRes.base64 } });
+            } else {
+                imageDataUrls.push(`data:${mime};base64,${mainImgRes.base64}`);
             }
         }
-        if (Array.isArray(mediaOpts?.optionImageUrls) && mediaOpts.optionImageUrls.length > 0) {
-            const optImgs = await Promise.all(mediaOpts.optionImageUrls.slice(0, 4).map(u => u ? fetchMediaBase64(u) : null));
-            optImgs.forEach((img, idx) => {
+        if (Array.isArray(optImgsRes) && optImgsRes.length > 0) {
+            optImgsRes.forEach((img, idx) => {
                 if (img?.base64) {
                     const mime = img.contentType || 'image/jpeg';
                     if (provider === 'gemini') {
@@ -1358,7 +1448,12 @@
         const trField = audioAttachedForGemini ? '"transcript": "verbatim spoken audio", ' : '';
 
         let instruction = '';
-        let jsonSpec = `{${trField}"reason": "brief step-by-step grammar/IPA/context verification", "answer": "..."}`;
+        const isTrapQuestion = isPronunciationQ || isStressQ || isErrorIdQ || isOppositeQ;
+        const isHardQuestion = isTrapQuestion || isOddOneOutQ || taskHint === 'multiblank' || taskHint === 'reorder' || qText.length >= 200;
+        const reasonSpec = (isPronunciationQ || isStressQ || isErrorIdQ || isOddOneOutQ)
+            ? 'concise IPA/stress/rule check'
+            : 'short 5-12 word reason';
+        let jsonSpec = `{${trField}"reason": "${reasonSpec}", "answer": "..."}`;
         const rawBlankLens = Array.isArray(mediaOpts?.blankLengths) ? mediaOpts.blankLengths.map(n => Number(n || 0)) : [];
         const blankLens = rawBlankLens.map(n => (n > 0 && n < 18) ? n : 0);
         const fixedMaxInput = (Number(mediaOpts?.maxInput || 0) > 0 && Number(mediaOpts?.maxInput || 0) < 18) ? Number(mediaOpts.maxInput) : 0;
@@ -1370,36 +1465,79 @@
                 ? `- Blank ${i + 1}: EXACTLY ${n} character(s)`
                 : `- Blank ${i + 1}: natural word/phrase (any valid length)`).join('\n');
             instruction = `Task: Fill ALL ${blankLens.length} blank(s) marked by underscores ("_") in this Vietnamese IOE English sentence rewrite / fill-in-the-blank question with 100% accuracy.${emphasisHint}\n${hasFixedAny ? 'STRICT CHARACTER LENGTH REQUIREMENTS:' : 'BLANK SPECIFICATIONS:'}\n${specLines}\nRules:\n- For fixed-length blanks, count EVERY SINGLE LETTER (including apostrophes/hyphens if any) in "reason" (e.g. l-a-s-t = 4, t-a-l-k-e-d = 6). Each fixed-length entry in "blanks" MUST match its exact character length.\n- If underscores appear INSIDE a partial word (e.g. sc__(2 chars)ol), put the complete word in "fullWords" ("school") and ONLY the missing letters in "blanks" ("ho").\n- If a blank is a whole word (e.g. ____(4 chars)), put that exact word in "blanks".\n- Match natural English capitalization (capital at sentence start / proper nouns, lowercase mid-sentence).\n- Provide "answer" as the blanks joined by "|".`;
-            jsonSpec = `{${trField}"reason": "grammar/rewrite verification + exact letter count per blank", "fullWords": ["word1", "word2"], "blanks": ["w1", "w2"], "answer": "w1|w2"}`;
+            jsonSpec = `{${trField}"reason": "brief grammar + exact letter count", "fullWords": ["word1", "word2"], "blanks": ["w1", "w2"], "answer": "w1|w2"}`;
         } else if (taskHint === 'reorder') {
-            instruction = `Task: Reorder ALL ${cleanOpts.length} numbered word/phrase/dialogue blocks below into ONE 100% grammatically natural English sentence or dialogue.${emphasisHint}\nNumbered blocks:\n${cleanOpts.map((b, i) => `${i}: ${b}`).join('\n')}\nRules:\n- You MUST use EVERY index from 0 to ${cleanOpts.length - 1} EXACTLY ONCE.\n- Do NOT add, drop, split, or paraphrase any word.\n- Check English word order carefully: Statement (S + Adv + V + O + Manner + Place + Time), Question (WH + aux + S + V?), Exclamation (What a/an + adj + N! / How + adj + S + V!).\n- For dialogue turns (e.g. A:/B:), follow natural question->answer conversational flow.\n- Capitalized block goes first; punctuation block (., ?, !) goes at the end.\n- In "reason", verify the assembled sentence word-by-word and confirm "order" has length ${cleanOpts.length}.`;
-            jsonSpec = `{${trField}"reason": "syntax check & verification", "order": [0, 1, ...], "answer": "full exact sentence"}`;
+            instruction = `Task: Reorder ALL ${cleanOpts.length} numbered word/phrase/dialogue blocks below into ONE 100% grammatically natural English sentence or dialogue.${emphasisHint}\nNumbered blocks:\n${cleanOpts.map((b, i) => `${i}: ${b}`).join('\n')}\nRules:\n- You MUST use EVERY index from 0 to ${cleanOpts.length - 1} EXACTLY ONCE.\n- Do NOT add, drop, split, or paraphrase any word.\n- Check English word order carefully: Statement (S + Adv + V + O + Manner + Place + Time), Question (WH + aux + S + V?), Exclamation (What a/an + adj + N! / How + adj + S + V!).\n- For dialogue turns (e.g. A:/B:), follow natural question->answer conversational flow.\n- Capitalized block goes first; punctuation block (., ?, !) goes at the end.\n- In "reason", verify the assembled sentence and confirm "order" has length ${cleanOpts.length}.`;
+            jsonSpec = `{${trField}"reason": "brief syntax check", "order": [0, 1, ...], "answer": "full exact sentence"}`;
         } else if (taskHint === 'pairs') {
             instruction = `Task: Match ALL ${cleanOpts.length} numbered cards below into ${Math.floor(cleanOpts.length / 2)} exact pairs.${emphasisHint}\nCards:\n${cleanOpts.map((c, i) => `${i}: ${c}`).join('\n')}\nRules: Every index 0..${cleanOpts.length - 1} must appear once. Return both index pairs and exact card text pairs.`;
             jsonSpec = `{${trField}"reason": "brief matching check", "pairs": [[0, 3], [1, 2]], "answer": [["cardA", "cardB"], ...]}`;
         } else if (taskHint === 'blank' && fixedMaxInput > 0) {
             promptQText = annotateBlanksWithLengths(qText, [fixedMaxInput]);
             instruction = `Task: Fill the missing letter(s) represented by underscores ("_") in this Vietnamese IOE English question.${emphasisHint}\nRequired character length: EXACTLY ${fixedMaxInput} character(s).\n- First determine the complete English word ("fullWord") from sentence/audio/image context and verify its exact spelling and letter count in "reason".\n- If the whole word is underscores (e.g. _____(${fixedMaxInput} chars)), "answer" is the full ${fixedMaxInput}-letter word.\n- If partial letters are already given (e.g. sc__(2 chars)ol or t_(1 char)m_(1 char)rrow), "answer" MUST contain ONLY the ${fixedMaxInput} missing letter(s) in exact left-to-right order.`;
-            jsonSpec = `{${trField}"reason": "context & letter-by-letter count", "fullWord": "complete word", "answer": "exact ${fixedMaxInput} chars"}`;
+            jsonSpec = `{${trField}"reason": "brief word & letter count", "fullWord": "complete word", "answer": "exact ${fixedMaxInput} chars"}`;
         } else if (isTrueFalse) {
             instruction = `Task: Decide whether the statement is True or False based strictly on the Listening Audio, Audio Transcript, Image, or Passage provided.${emphasisHint}\nRules:\n- Check negations, numbers, names, dates, and synonyms carefully in "reason" BEFORE answering.\n- "answer" MUST be strictly "True" or "False". NEVER repeat the statement sentence.`;
-            jsonSpec = `{${trField}"reason": "exact evidence from audio/passage/image", "answer": "True"}`;
+            jsonSpec = `{${trField}"reason": "brief evidence from audio/passage/image", "answer": "True"}`;
         } else if (cleanOpts.length > 0) {
-            instruction = `You are a national-level Vietnamese Olympic English (IOE) champion solving this multiple-choice question with 100% accuracy.${emphasisHint}\nAnalyze EVERY option carefully in "reason" BEFORE selecting the single best answer.\nReturn the exact 0-based "index" AND exact verbatim option text in "answer" (without A./B./C./D. prefix).`;
-            jsonSpec = `{${trField}"reason": "step-by-step elimination & verification", "index": 0, "answer": "exact option text"}`;
+            instruction = `You are a national-level Vietnamese Olympic English (IOE) champion solving this multiple-choice question with 100% accuracy.${emphasisHint}\nCheck EVERY option carefully in "reason" BEFORE selecting the single best answer.\nReturn the exact 0-based "index" AND exact verbatim option text in "answer" (without A./B./C./D. prefix).`;
+            jsonSpec = `{${trField}"reason": "${reasonSpec}", "index": 0, "answer": "exact option text"}`;
         } else {
             instruction = `Solve this Vietnamese Olympic English (IOE) question with 100% accuracy.${emphasisHint}\nIf fill in the blank, return ONLY the missing word or phrase (do NOT repeat the full sentence).\nIf word reordering, return ONLY the full reordered English sentence.`;
         }
 
         const prompt = `${instruction}\nReturn ONLY valid raw JSON matching ${jsonSpec} with NO markdown fences.\nQuestion: ${promptQText}${audioTranscriptNote}${optsText}${wrongNote}`;
+        const aiCallOpts = {
+            isHardQuestion,
+            maxOutputTokens: (taskHint === 'multiblank' || taskHint === 'reorder' || taskHint === 'pairs') ? 1024 : 512
+        };
+        const judgeCallOpts = { isHardQuestion: true, isTieBreaker: true, maxOutputTokens: 768 };
+
+        const isLiveHttp = (typeof location !== 'undefined' && /^https?:$/i.test(location.protocol || ''));
+        const isTestForcedVerify = (IOE.state?._enableVerifyForTest === true || IOE.state?._enableTieBreakForTest === true);
+        const qMode = IOE.featureConfigs?.questionMode || 'stealth';
+        const vMode = IOE.featureConfigs?.verifyMode || '';
+        const speedPreset = IOE.featureConfigs?.speedPreset || '';
+        const cfgSolveMs = Number(IOE.featureConfigs?.solveDelayMs ?? IOE.featureConfigs?.autoDelay ?? 1800);
+        const shouldDoubleCheck = isTestForcedVerify || (
+            isLiveHttp &&
+            qMode !== 'turbo' &&
+            vMode !== 'off' &&
+            (
+                speedPreset === 'ultra_safe' || vMode === 'strict'
+                    ? true
+                    : (qMode === 'fast' || speedPreset === 'fast' || vMode === 'traps' || (speedPreset === 'custom' && cfgSolveMs <= 1200))
+                        ? isTrapQuestion
+                        : isHardQuestion
+            )
+        );
+        const canTieBreak = isLiveHttp || IOE.state?._enableTieBreakForTest === true;
+        // Fire Blind Pass 2 concurrently with Pass 1 on live blind tasks when no recent 429 (cuts 2-pass latency in HALF!)
+        const canParallelPass2 = isLiveHttp && !isTestForcedVerify && shouldDoubleCheck && (Date.now() - lastGlobalRateLimitAt > 30000);
+        const prebuiltBlindPrompt = !canParallelPass2 ? '' : (
+            taskHint === 'reorder'
+                ? `${prompt}\n\nINDEPENDENT VERIFICATION: Reorder all blocks completely from scratch. Independently verify English syntax, word order, auxiliaries, prepositions, capitalization, and punctuation. Return raw JSON.`
+                : (cleanOpts.length >= 2 && taskHint !== 'pairs' && taskHint !== 'multiblank' && !(taskHint === 'blank' && fixedMaxInput > 0))
+                    ? `${prompt}\n\nINDEPENDENT VERIFICATION: Solve this question completely from scratch without assumptions! Re-check every option for traps: IPA pronunciation, primary stress, NOT/EXCEPT/OPPOSITE vs CLOSEST, tense/agreement, audio/image details. Return raw JSON.`
+                    : ''
+        );
 
         try {
-            let raw = await callAiRaw(prompt, inlineParts, imageDataUrls);
+            let raw = null;
+            let parallelPass2Raw = null;
+            if (prebuiltBlindPrompt) {
+                [raw, parallelPass2Raw] = await Promise.all([
+                    callAiRaw(prompt, inlineParts, imageDataUrls, aiCallOpts),
+                    callAiRaw(prebuiltBlindPrompt, inlineParts, imageDataUrls, aiCallOpts)
+                ]);
+            } else {
+                raw = await callAiRaw(prompt, inlineParts, imageDataUrls, aiCallOpts);
+            }
             if (!raw) return null;
             let parsed = extractJsonPayload(raw);
             // Guard against truncated/broken JSON responses — NEVER auto-fill partial reasoning text!
             if (!parsed && /[{"]|\breason\b|\banswer\b/i.test(raw)) {
-                const retryRaw = await callAiRaw(`${prompt}\n\nIMPORTANT: Your previous response was truncated/invalid JSON. Keep "reason" concise (under 25 words) and output COMPLETE valid raw JSON.`, inlineParts, imageDataUrls);
+                const retryRaw = await callAiRaw(`${prompt}\n\nIMPORTANT: Your previous response was truncated/invalid JSON. Keep "reason" concise (under 15 words) and output COMPLETE valid raw JSON.`, inlineParts, imageDataUrls, aiCallOpts);
                 if (retryRaw) {
                     const retryParsed = extractJsonPayload(retryRaw);
                     if (retryParsed) {
@@ -1443,11 +1581,6 @@
                 return null;
             }
 
-            const isLiveHttp = (typeof location !== 'undefined' && /^https?:$/i.test(location.protocol || ''));
-            const shouldDoubleCheck = (IOE.featureConfigs?.questionMode !== 'turbo') &&
-                (isLiveHttp || IOE.state?._enableVerifyForTest === true || IOE.state?._enableTieBreakForTest === true);
-            const canTieBreak = isLiveHttp || IOE.state?._enableTieBreakForTest === true;
-
             if (taskHint === 'multiblank' && blankLens.length > 0) {
                 const checkBadBlanks = (arr) => blankLens
                     .map((len, i) => (!String(arr[i] || '').trim() || (len > 0 && String(arr[i] || '').length !== len)) ? i : -1)
@@ -1465,7 +1598,7 @@
                         ? `Blank ${i + 1} MUST be EXACTLY ${blankLens[i]} chars (you gave "${aligned[i] || ''}" which has ${String(aligned[i] || '').length} chars)`
                         : `Blank ${i + 1} cannot be empty`).join('; ');
                     const retryPrompt = `${prompt}\n\nCORRECTION REQUIRED (Attempt ${attempt + 1}): Your previous blanks ${JSON.stringify(aligned)} failed validation: ${feedback}.\nSpell out each letter and count carefully so every blank matches its exact character length, then return corrected raw JSON.`;
-                    const retryRaw = await callAiRaw(retryPrompt, inlineParts, imageDataUrls);
+                    const retryRaw = await callAiRaw(retryPrompt, inlineParts, imageDataUrls, aiCallOpts);
                     if (!retryRaw) break;
                     const rp = extractJsonPayload(retryRaw);
                     const rArr = Array.isArray(rp?.blanks) && rp.blanks.length === blankLens.length
@@ -1482,7 +1615,7 @@
                 // Blind Pass 2 + Pass 3 Tie-Breaker Judge when all char lengths match
                 if (shouldDoubleCheck && badIndices.length === 0) {
                     const vPrompt = `${prompt}\n\nINDEPENDENT VERIFICATION: Solve this question completely from scratch using a fresh grammatical analysis. Verify tense, rewrite equivalence, spelling, AND exact character length of every blank. Return raw JSON.`;
-                    const vRaw = await callAiRaw(vPrompt, inlineParts, imageDataUrls);
+                    const vRaw = await callAiRaw(vPrompt, inlineParts, imageDataUrls, aiCallOpts);
                     const vp = vRaw ? extractJsonPayload(vRaw) : null;
                     if (vp) {
                         const vArr = Array.isArray(vp.blanks) && vp.blanks.length === blankLens.length
@@ -1494,7 +1627,7 @@
                             const same = vAligned.join('|').toLowerCase() === aligned.join('|').toLowerCase();
                             if (!same && canTieBreak) {
                                 const jPrompt = `${prompt}\n\nTIE-BREAKER JUDGE: Two independent solvers disagreed.\n- Solver A: ${JSON.stringify(aligned)} (reason: "${aiReason.slice(0, 180)}")\n- Solver B: ${JSON.stringify(vAligned)} (reason: "${String(vp.reason || '').slice(0, 180)}")\nDecide strictly by English grammar, exact rewrite meaning, and exact character lengths. Return the single 100% correct raw JSON.`;
-                                const jRaw = await callAiRaw(jPrompt, inlineParts, imageDataUrls);
+                                const jRaw = await callAiRaw(jPrompt, inlineParts, imageDataUrls, judgeCallOpts);
                                 const jp = jRaw ? extractJsonPayload(jRaw) : null;
                                 if (jp) {
                                     const jArr = Array.isArray(jp.blanks) && jp.blanks.length === blankLens.length
@@ -1536,7 +1669,7 @@
                 let finalSent = finalOrder ? buildOrderSent(finalOrder) : extracted;
                 if (shouldDoubleCheck && finalSent) {
                     const vPrompt = `${prompt}\n\nINDEPENDENT VERIFICATION: Reorder all blocks completely from scratch. Independently verify English syntax, word order, auxiliaries, prepositions, capitalization, and punctuation. Return raw JSON.`;
-                    const vRaw = await callAiRaw(vPrompt, inlineParts, imageDataUrls);
+                    const vRaw = parallelPass2Raw || await callAiRaw(vPrompt, inlineParts, imageDataUrls, aiCallOpts);
                     const vp = vRaw ? extractJsonPayload(vRaw) : null;
                     if (vp) {
                         const vOrder = validateOrder(vp.order);
@@ -1545,7 +1678,7 @@
                             const same = vSent.toLowerCase().replace(/\s+/g, ' ') === finalSent.toLowerCase().replace(/\s+/g, ' ');
                             if (!same && canTieBreak) {
                                 const jPrompt = `${prompt}\n\nTIE-BREAKER JUDGE: Two independent solvers produced different word orders:\n- Solver A: "${finalSent}" (order=${JSON.stringify(finalOrder)}, reason="${aiReason.slice(0, 160)}")\n- Solver B: "${vSent}" (order=${JSON.stringify(vOrder)}, reason="${String(vp.reason || '').slice(0, 160)}")\nChoose the 100% grammatically natural English sentence/dialogue and return raw JSON.`;
-                                const jRaw = await callAiRaw(jPrompt, inlineParts, imageDataUrls);
+                                const jRaw = await callAiRaw(jPrompt, inlineParts, imageDataUrls, judgeCallOpts);
                                 const jp = jRaw ? extractJsonPayload(jRaw) : null;
                                 if (jp) {
                                     const jOrder = validateOrder(jp.order);
@@ -1585,7 +1718,7 @@
                 let fixedBlank = extractMissingLetters(qText, extracted, fixedMaxInput, aiFullWord);
                 for (let attempt = 0; attempt < 2 && fixedBlank.length !== fixedMaxInput; attempt++) {
                     const retryPrompt = `${prompt}\n\nCORRECTION REQUIRED (Attempt ${attempt + 1}): Your previous answer "${extracted}" (fullWord="${aiFullWord}") yielded "${fixedBlank}" (${fixedBlank.length} chars) instead of EXACTLY ${fixedMaxInput} missing character(s). Count every letter carefully and return corrected raw JSON.`;
-                    const retryRaw = await callAiRaw(retryPrompt, inlineParts, imageDataUrls);
+                    const retryRaw = await callAiRaw(retryPrompt, inlineParts, imageDataUrls, aiCallOpts);
                     if (!retryRaw) break;
                     const rp = extractJsonPayload(retryRaw);
                     const rAns = String(rp?.answer || '').trim();
@@ -1600,7 +1733,7 @@
                 }
                 if (shouldDoubleCheck && fixedBlank.length === fixedMaxInput) {
                     const vPrompt = `${prompt}\n\nINDEPENDENT VERIFICATION: Solve this missing-letter question completely from scratch. Check spelling, plural/singular, tense, audio/image clue, and exact ${fixedMaxInput}-character length. Return raw JSON.`;
-                    const vRaw = await callAiRaw(vPrompt, inlineParts, imageDataUrls);
+                    const vRaw = await callAiRaw(vPrompt, inlineParts, imageDataUrls, aiCallOpts);
                     const vp = vRaw ? extractJsonPayload(vRaw) : null;
                     if (vp) {
                         const vAns = String(vp.answer || '').trim();
@@ -1610,7 +1743,7 @@
                             const same = vFixed.toLowerCase() === fixedBlank.toLowerCase();
                             if (!same && canTieBreak) {
                                 const jPrompt = `${prompt}\n\nTIE-BREAKER JUDGE: Two solvers disagreed on the ${fixedMaxInput}-char blank:\n- Solver A: "${fixedBlank}" (fullWord="${aiFullWord}", reason="${aiReason.slice(0, 160)}")\n- Solver B: "${vFixed}" (fullWord="${vFw}", reason="${String(vp.reason || '').slice(0, 160)}")\nVerify spelling, context, audio/image, and exact ${fixedMaxInput}-char length, then return the single 100% correct raw JSON.`;
-                                const jRaw = await callAiRaw(jPrompt, inlineParts, imageDataUrls);
+                                const jRaw = await callAiRaw(jPrompt, inlineParts, imageDataUrls, judgeCallOpts);
                                 const jp = jRaw ? extractJsonPayload(jRaw) : null;
                                 if (jp) {
                                     const jFixed = extractMissingLetters(qText, String(jp.answer || '').trim(), fixedMaxInput, String(jp.fullWord || '').trim());
@@ -1653,7 +1786,7 @@
             // Blind Pass 2 + Pass 3 Tie-Breaker Judge on MC/TrueFalse/Pronunciation/Stress/Error-ID questions
             if (shouldDoubleCheck && cleanOpts.length >= 2 && finalAns) {
                 const vPrompt = `${prompt}\n\nINDEPENDENT VERIFICATION: Solve this question completely from scratch without assumptions! Re-check every option for traps: IPA pronunciation, primary stress, NOT/EXCEPT/OPPOSITE vs CLOSEST, tense/agreement, audio/image details. Return raw JSON.`;
-                const vRaw = await callAiRaw(vPrompt, inlineParts, imageDataUrls);
+                const vRaw = parallelPass2Raw || await callAiRaw(vPrompt, inlineParts, imageDataUrls, aiCallOpts);
                 const vp = vRaw ? extractJsonPayload(vRaw) : null;
                 if (vp) {
                     const hasVIdx = (typeof vp.index === 'number' && Number.isInteger(vp.index) && vp.index >= 0 && vp.index < cleanOpts.length);
@@ -1665,7 +1798,7 @@
                         const sameChoice = (vResolved.toLowerCase() === finalAns.toLowerCase()) || (aiIndex !== null && vIdx !== null && aiIndex === vIdx);
                         if (!sameChoice && canTieBreak) {
                             const jPrompt = `${prompt}\n\nTIE-BREAKER JUDGE: Two independent experts disagreed on this IOE question.\n- Expert A chose index=${aiIndex}, answer="${finalAns}" (reasoning: "${aiReason.slice(0, 220)}")\n- Expert B chose index=${vIdx}, answer="${vResolved}" (reasoning: "${vReason.slice(0, 220)}")\nCarefully verify EVERY rule (IPA, word stress, grammar, collocation, audio/image evidence) and determine which answer is 100% correct. Return ONLY raw JSON with the winning "index" and "answer".`;
-                            const jRaw = await callAiRaw(jPrompt, inlineParts, imageDataUrls);
+                            const jRaw = await callAiRaw(jPrompt, inlineParts, imageDataUrls, judgeCallOpts);
                             const jp = jRaw ? extractJsonPayload(jRaw) : null;
                             if (jp) {
                                 const hasJIdx = (typeof jp.index === 'number' && Number.isInteger(jp.index) && jp.index >= 0 && jp.index < cleanOpts.length);
@@ -1811,7 +1944,7 @@
             const prompt = `You are a national-level English Olympiad teacher solving a Vietnamese IOE Cloze Test with 100% accuracy.\nPassage:\n${passageText}\n\n${rowsFormatted ? `Candidate choices:\n${rowsFormatted}\n` : ''}Rules:\n- Read the ENTIRE passage first. For EVERY numbered blank, verify grammar, tense, subject-verb agreement, collocations, prepositions, and sentence meaning in "reason" BEFORE picking the answer.\n- When candidate choices are listed, choose ONLY from the listed choices verbatim (no A./B./C./D. prefix).\nReturn ONLY raw JSON matching {"reason":"brief per-blank check","answers":{"1":"word1","2":"word2"}}.`;
 
             try {
-                const raw = await callAiRaw(prompt);
+                const raw = await callAiRaw(prompt, [], [], { isHardQuestion: true, maxOutputTokens: 2048 });
                 if (!raw) return {};
                 const parsed = extractJsonPayload(raw);
                 if (!parsed) return {};
@@ -1836,7 +1969,10 @@
                 const retryPass = await queryRows(missingRows);
                 Object.assign(firstPass, retryPass);
             }
-            const shouldVerifyCloze = (IOE.featureConfigs?.questionMode !== 'turbo') &&
+            const strictClozeAudit = IOE.state?._enableVerifyForTest === true ||
+                IOE.featureConfigs?.speedPreset === 'ultra_safe' ||
+                IOE.featureConfigs?.verifyMode === 'strict';
+            const shouldVerifyCloze = strictClozeAudit && (IOE.featureConfigs?.questionMode !== 'turbo') &&
                 ((typeof location !== 'undefined' && /^https?:$/i.test(location.protocol || '')) || IOE.state?._enableVerifyForTest === true);
             if (shouldVerifyCloze && Object.keys(firstPass).length > 0) {
                 const rowsFmt = rows.map(r => {
@@ -1847,7 +1983,7 @@
                 }).join('\n');
                 const vPrompt = `You are reviewing a completed Vietnamese IOE Cloze Test for 100% accuracy.\nPassage:\n${passageText}\n\nDraft answers and choices:\n${rowsFmt}\n\nCarefully audit EVERY blank in full passage context for tense, subject-verb agreement, preposition/collocation, part of speech, and logical meaning. Fix any flawed blank; keep correct ones unchanged. Choose verbatim from listed choices.\nReturn ONLY raw JSON matching {"reason":"audit summary","answers":{"1":"word1","2":"word2"}}.`;
                 try {
-                    const vRaw = await callAiRaw(vPrompt);
+                    const vRaw = await callAiRaw(vPrompt, [], [], { isHardQuestion: true, maxOutputTokens: 2048 });
                     const vp = vRaw ? extractJsonPayload(vRaw) : null;
                     const ansMap = (vp?.answers && typeof vp.answers === 'object' && !Array.isArray(vp.answers)) ? vp.answers : vp;
                     if (ansMap && typeof ansMap === 'object') {
@@ -2145,14 +2281,25 @@
             }
         }
 
-        // Tier 2: AI Solver
+        // Tier 2: AI Solver (with instant session cache hit for retries & background lookahead prefetch!)
         const apiKey = (IOE.featureConfigs?.apiKey || '').trim();
         if (!apiKey) {
             IOE.toast('⚠️ Chưa nhập API Key AI trong mục Tùy chỉnh (chỉ chạy Tier 0/CAS)', 2400);
             return null;
         }
 
-        IOE.toast('🔍 Đang giải câu hỏi...', 1000);
+        const aiCacheKey = makeAiCacheKey(apiKey, qId, qText, options, taskHint, mediaOpts);
+        const allowCache = !mediaOpts?.bypassCache && !IOE.state?._enableVerifyForTest && !IOE.state?._enableTieBreakForTest;
+        if (allowCache && aiSolvedCache.has(aiCacheKey)) {
+            const cachedMeta = aiSolvedCache.get(aiCacheKey);
+            if (cachedMeta?.answer && !isAnswerWrong(qId, cachedMeta.answer)) {
+                IOE.state.solvedMeta.set(qId || normKey(qText), cachedMeta);
+                IOE.events.emit('questionSolved', cachedMeta);
+                return cachedMeta;
+            }
+        }
+
+        IOE.toast('🔍 Đang giải câu hỏi...', 900);
         const aiObj = await solveWithAi(qId, qText, options, taskHint, mediaOpts);
         const aiAns = aiObj?.answer || '';
         if (aiAns && !isAnswerWrong(qId, aiAns)) {
@@ -2170,6 +2317,10 @@
                 tier: lastUsedModelName ? `Tier 2 (${lastUsedModelName})` : 'Tier 2 (AI)',
                 thinking
             };
+            const canCacheReorder = taskHint !== 'reorder' || !Array.isArray(options) || options.length === 0 ||
+                (Array.isArray(aiObj.order) && aiObj.order.length === options.length) ||
+                tokenizeForBag(aiAns) === tokenizeForBag(options.join(' '));
+            if (canCacheReorder) storeAiCache(aiCacheKey, meta);
             IOE.appendLog?.(`[AI ${lastUsedModelName || 'model'}] "${String(qText).slice(0, 48)}" -> "${aiAns}"`);
             IOE.state.solvedMeta.set(qId || normKey(qText), meta);
             IOE.events.emit('questionSolved', meta);
@@ -2184,6 +2335,74 @@
         }
 
         return null;
+    }
+
+    function makeAiCacheKey(apiKey, qId, qText, options = [], taskHint = '', mediaOpts = null) {
+        const prov = detectProvider(apiKey);
+        const optSig = Array.isArray(options) ? options.map(o => String(o || '').trim()).join('|').slice(0, 120) : '';
+        const mediaSig = `${String(mediaOpts?.audioUrl || '').slice(-40)}|${String(mediaOpts?.imageUrl || '').slice(-40)}|${Array.isArray(mediaOpts?.optionImageUrls) ? mediaOpts.optionImageUrls.join(',').slice(-60) : ''}`;
+        const lenSig = `${Number(mediaOpts?.maxInput || 0)}:${Array.isArray(mediaOpts?.blankLengths) ? mediaOpts.blankLengths.join(',') : ''}`;
+        return `${prov}|id:${String(qId ?? '')}|${taskHint}|${normKey(qText)}|${optSig}|${mediaSig}|${lenSig}`;
+    }
+
+    function storeAiCache(key, meta) {
+        if (!key || !meta?.answer) return;
+        if (aiSolvedCache.size >= 120) {
+            aiSolvedCache.delete(aiSolvedCache.keys().next().value);
+        }
+        aiSolvedCache.set(key, meta);
+    }
+
+    let _prefetchInFlight = false;
+    async function prefetchQuestion(qId, qText, options = [], taskHint = '', mediaOpts = null) {
+        if (_prefetchInFlight || !checkLicensed()) return false;
+        if (Date.now() - lastGlobalRateLimitAt < 30000) return false;
+        const apiKey = (IOE.featureConfigs?.apiKey || '').trim();
+        if (!apiKey) return false;
+        const cleanQ = decodeHtmlEntities(String(qText || '')).trim();
+        if (!cleanQ && !qId) return false;
+        // Skip if already solvable at 0ms from Tier 0 or AI cache
+        if (qId && IOE.state.correctAnswers.has(String(qId))) return false;
+        const cacheKey = makeAiCacheKey(apiKey, qId, cleanQ, options, taskHint, mediaOpts);
+        if (aiSolvedCache.has(cacheKey)) return true;
+
+        _prefetchInFlight = true;
+        try {
+            const aiObj = await solveWithAi(qId, cleanQ, options, taskHint, mediaOpts);
+            const aiAns = aiObj?.answer || '';
+            const canCachePrefetch = taskHint !== 'reorder' || !Array.isArray(options) || options.length === 0 ||
+                (Array.isArray(aiObj.order) && aiObj.order.length === options.length) ||
+                tokenizeForBag(aiAns) === tokenizeForBag(options.join(' '));
+            if (aiAns && !isAnswerWrong(qId, aiAns) && canCachePrefetch) {
+                const thinking = aiObj.reason
+                    ? `🧠 [AI Pre-Solve 0ms]:\n• ${aiObj.reason}\n➔ Đáp án: ${aiAns}`
+                    : generate0msThinking(cleanQ, aiAns, 'Tier 2 (Pre-Solve)');
+                storeAiCache(cacheKey, {
+                    qId,
+                    qText: cleanQ,
+                    answer: aiAns,
+                    blanks: aiObj.blanks || null,
+                    order: aiObj.order || null,
+                    pairs: aiObj.pairs || null,
+                    index: typeof aiObj.index === 'number' ? aiObj.index : null,
+                    tier: lastUsedModelName ? `Tier 2 (${lastUsedModelName} • Pre-Solve)` : 'Tier 2 (Pre-Solve)',
+                    thinking
+                });
+                return true;
+            }
+            return false;
+        } catch (e) {
+            return false;
+        } finally {
+            _prefetchInFlight = false;
+        }
+    }
+
+    function clearAiCache() {
+        aiSolvedCache.clear();
+        audioTranscriptCache.clear();
+        modelRateLimitedUntil.clear();
+        lastGlobalRateLimitAt = 0;
     }
 
     function normKey(s) {
@@ -2553,6 +2772,8 @@
 
     IOE.question = {
         solveQuestion,
+        prefetchQuestion,
+        clearAiCache,
         solveClozePassage,
         scanCocosMemoryForAnswers,
         bypassIOESystemAnswers,

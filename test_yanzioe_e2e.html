@@ -2232,6 +2232,14 @@
                     poll: window.IOE.pacing.getPollIntervalMs(),
                     minSec: window.IOE.pacing.getMinExamSeconds(10)
                 };
+                const btnFast72 = document.querySelector('.yanz-preset-btn[data-preset="fast"]');
+                btnFast72?.click();
+                const fastSnap = {
+                    solve: window.IOE.featureConfigs.solveDelayMs,
+                    fill: window.IOE.featureConfigs.fillDelayMs,
+                    mode: window.IOE.featureConfigs.questionMode,
+                    verify: window.IOE.featureConfigs.verifyMode
+                };
                 btnTurbo72?.click();
                 const turboSnap = {
                     solve: window.IOE.featureConfigs.solveDelayMs,
@@ -2254,10 +2262,11 @@
                 window.IOE.featureConfigs.speedPreset = prevPreset72;
                 window.IOE.featureConfigs.questionMode = prevMode72;
                 window.IOE.features.humanPacing = prevPace72;
-                log('72. Speed presets (ultra_safe/turbo) & dual sliders (solveDelayMs, fillDelayMs) sync UI, persist & scale pacing monotonically',
-                    !!btnUltra72 && !!btnTurbo72 && !!rngFill72 &&
+                log('72. Speed presets (ultra_safe/fast/turbo) & dual sliders (solveDelayMs, fillDelayMs) sync UI, persist & scale pacing monotonically',
+                    !!btnUltra72 && !!btnFast72 && !!btnTurbo72 && !!rngFill72 &&
                     ultraSnap.solve === 5000 && ultraSnap.fill === 165 && ultraSnap.pacing === true && ultraSnap.minSec >= 60 &&
-                    turboSnap.solve === 300 && turboSnap.fill === 0 && turboSnap.pacing === false && turboSnap.mode === 'turbo' &&
+                    fastSnap.solve === 650 && fastSnap.fill === 20 && fastSnap.mode === 'fast' && fastSnap.verify === 'traps' &&
+                    turboSnap.solve === 200 && turboSnap.fill === 0 && turboSnap.pacing === false && turboSnap.mode === 'turbo' &&
                     turboSnap.poll < ultraSnap.poll && customOk72);
 
                 // Test 73: Anti-scan humanized char-by-char typing in Cocos EditBox & textComp.inputTxt (vs instant when fillDelayMs=0)
@@ -2462,8 +2471,80 @@
                 log('78. Partial typing emits DOM "change" only once on final char & incomplete Cloze (2/6) never prematurely submits',
                     inputCount78 === 4 && changeCount78 === 1 && partialClozeSub78 === false);
 
+                // Test 79: Fast Groq routing (llama-3.3-70b first), 0ms 429 failover + cooldown & adaptive Gemini thinkingBudget (0 turbo / 256 safe simple)
+                window.IOE.state.correctAnswers.clear();
+                window.IOE.question.clearAiCache?.();
+                const prevKey79 = window.IOE.featureConfigs.apiKey;
+                const prevFetch79 = window.fetch;
+                const prevMode79 = window.IOE.featureConfigs.questionMode;
+                const prevPreset79 = window.IOE.featureConfigs.speedPreset;
+                const prevSolve79 = window.IOE.featureConfigs.solveDelayMs;
+                const groqSeq79 = [];
+                window.IOE.featureConfigs.apiKey = 'gsk_speed_test_79';
+                window.fetch = async (url, opts) => {
+                    const body = JSON.parse(opts?.body || '{}');
+                    groqSeq79.push(body.model);
+                    if (body.model === 'llama-3.3-70b-versatile') {
+                        return { ok: false, status: 429, text: async () => '{"error":{"message":"rate limit"}}' };
+                    }
+                    return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content: JSON.stringify({ reason: 'fast', index: 0, answer: 'blue' }) } }] }) };
+                };
+                const t79Start = Date.now();
+                const r79a = await window.IOE.question.solveQuestion('q_79_a', 'Sky color?', ['blue', 'red']);
+                const r79b = await window.IOE.question.solveQuestion('q_79_b', 'Sea color?', ['blue', 'green']);
+                const t79Elapsed = Date.now() - t79Start;
+
+                // Adaptive Gemini thinkingBudget: 0 on turbo, 256 on safe simple question
+                const budgets79 = [];
+                window.IOE.featureConfigs.apiKey = 'AIzaSySpeedBudget79';
+                window.fetch = async (url, opts) => {
+                    const b = JSON.parse(opts?.body || '{}');
+                    budgets79.push(b?.generationConfig?.thinkingConfig?.thinkingBudget);
+                    return { ok: true, status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ reason: 'ok', index: 0, answer: 'cat' }) }] } }] }) };
+                };
+                window.IOE.pacing.applySpeedPreset('turbo');
+                await window.IOE.question.solveQuestion('q_79_g1', 'Pick animal:', ['cat', 'car']);
+                window.IOE.pacing.applySpeedPreset('safe');
+                await window.IOE.question.solveQuestion('q_79_g2', 'Pick pet:', ['cat', 'bus']);
+
+                window.fetch = prevFetch79;
+                window.IOE.featureConfigs.apiKey = prevKey79;
+                window.IOE.featureConfigs.questionMode = prevMode79;
+                window.IOE.featureConfigs.speedPreset = prevPreset79;
+                window.IOE.featureConfigs.solveDelayMs = prevSolve79;
+                log('79. Groq prioritizes llama-3.3-70b, fails over 429 in <400ms with cooldown & Gemini adapts thinkingBudget (0 turbo / 256 safe simple)',
+                    groqSeq79[0] === 'llama-3.3-70b-versatile' &&
+                    groqSeq79[1] === 'meta-llama/llama-4-scout-17b-16e-instruct' &&
+                    groqSeq79[2] === 'meta-llama/llama-4-scout-17b-16e-instruct' &&
+                    r79a?.answer === 'blue' && r79b?.answer === 'blue' && t79Elapsed < 400 &&
+                    budgets79[0] === 0 && budgets79[1] === 256);
+
+                // Test 80: prefetchQuestion warms aiSolvedCache for 0ms next-question solve & recordAdaptiveMistake invalidates cache
+                window.IOE.state.correctAnswers.clear();
+                window.IOE.question.clearAiCache?.();
+                const prevKey80 = window.IOE.featureConfigs.apiKey;
+                const prevFetch80 = window.fetch;
+                let netCalls80 = 0;
+                window.IOE.featureConfigs.apiKey = 'AIzaSyPrefetch80';
+                window.fetch = async () => {
+                    netCalls80++;
+                    const ans = netCalls80 === 1 ? 'apple' : 'banana';
+                    const idx = netCalls80 === 1 ? 0 : 1;
+                    return { ok: true, status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ reason: 'fruit', index: idx, answer: ans }) }] } }] }) };
+                };
+                const prefOk80 = await window.IOE.question.prefetchQuestion('q_pre_80', 'Which fruit is red?', ['apple', 'banana']);
+                const hit80 = await window.IOE.question.solveQuestion('q_pre_80', 'Which fruit is red?', ['apple', 'banana']);
+                const callsAfterHit80 = netCalls80;
+                window.IOE.question.recordAdaptiveMistake('q_pre_80', 'apple');
+                const afterMistake80 = await window.IOE.question.solveQuestion('q_pre_80', 'Which fruit is red?', ['apple', 'banana']);
+                window.fetch = prevFetch80;
+                window.IOE.featureConfigs.apiKey = prevKey80;
+                log('80. prefetchQuestion warms 0ms AI cache hit (0 extra calls) & recordAdaptiveMistake invalidates cached wrong answer',
+                    prefOk80 === true && hit80?.answer === 'apple' && callsAfterHit80 === 1 &&
+                    netCalls80 === 2 && afterMistake80?.answer === 'banana');
+
                 // Final summary
-                const allPassed = failCount === 0 && passCount >= 80;
+                const allPassed = failCount === 0 && passCount >= 82;
                 document.title = allPassed ? 'YANZIOE_E2E_PASSED' : 'YANZIOE_E2E_FAILED';
                 log(`\n🎉 SUMMARY: ${passCount} PASSED, ${failCount} FAILS. STATUS: ${document.title}`, allPassed);
             } catch (err) {

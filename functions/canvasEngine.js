@@ -1397,6 +1397,67 @@
         }
     }
 
+    function prefetchThiThuNext(ttComp, nextIdx) {
+        try {
+            if (typeof location === 'undefined' || !/^https?:$/i.test(location.protocol || '')) return;
+            if (!IOE.question?.prefetchQuestion || !ttComp) return;
+            const qList = ttComp.gameData?.question || [];
+            const q = qList[nextIdx];
+            if (!q) return;
+            const fmtEmph = IOE.question?.preserveEmphasisText || ((s) => String(s || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+            const isUrl = (s) => /^https?:\/\//i.test(String(s || '').trim());
+            const isAud = (s) => /\.(mp3|wav|ogg|m4a)(\?|$)/i.test(String(s || '').trim());
+            const isImg = (s) => /\.(png|jpe?g|gif|webp)(\?|$)/i.test(String(s || '').trim());
+            const desc = q.Description || null;
+            let audioUrl = '', imageUrl = '', passage = '';
+            if (desc) {
+                if ((desc.type === 1 || isImg(desc.content)) && desc.content) imageUrl = String(desc.content).trim();
+                else if ((desc.type === 2 || isAud(desc.content)) && desc.content) audioUrl = String(desc.content).replace(/\.MP3$/i, '.mp3').trim();
+                else if (desc.type === 4 && desc.content) passage = fmtEmph(desc.content);
+            }
+            if (q.content) {
+                if (!imageUrl && (q.content.type === 1 || isImg(q.content.content)) && q.content.content) imageUrl = String(q.content.content).trim();
+                else if (!audioUrl && (q.content.type === 2 || isAud(q.content.content)) && q.content.content) audioUrl = String(q.content.content).replace(/\.MP3$/i, '.mp3').trim();
+            }
+            const rawCont = (q.content?.content && !isUrl(q.content.content)) ? q.content.content : '';
+            const rawStem = fmtEmph(rawCont);
+            const qPrompt = passage ? `[Passage]: ${passage}\nQuestion: ${rawStem}` : rawStem;
+            const qId = q.id ?? nextIdx;
+            const rawAns = Array.isArray(q.ans) ? q.ans : [];
+            // Prefetch MC (type 10) with text options, or Word Sort (type 5)
+            if (q.type === 10 && rawAns.length >= 2) {
+                const optionImageUrls = [];
+                const opts = [];
+                const dispOpts = [];
+                for (const a of rawAns) {
+                    const raw = String(a?.content || '').trim();
+                    if (!raw) continue;
+                    if ((a?.type === 1 || isImg(raw)) && isUrl(raw)) {
+                        optionImageUrls.push(raw);
+                        opts.push(`[Image: ${raw.split('/').pop()}]`);
+                        dispOpts.push(`[Image: ${raw.split('/').pop()}]`);
+                    } else {
+                        const plain = stripOptPrefix(decodeHtml(raw.replace(/<[^>]+>/g, '')).trim());
+                        if (plain) {
+                            opts.push(plain);
+                            dispOpts.push(fmtEmph(raw) || plain);
+                        }
+                    }
+                }
+                if (opts.length >= 2) {
+                    IOE.question.prefetchQuestion(qId, qPrompt || 'Choose the best answer', opts, '', {
+                        audioUrl, imageUrl, optionImageUrls, displayOptions: dispOpts
+                    });
+                }
+            } else if (q.type === 5 && rawAns.length >= 2) {
+                const words = rawAns.map(a => decodeHtml(String(a?.content || '').replace(/<[^>]+>/g, '')).trim()).filter(Boolean);
+                if (words.length >= 2) {
+                    IOE.question.prefetchQuestion(qId, `Arrange words: ${words.join(' | ')}`, words, 'reorder', { audioUrl, imageUrl });
+                }
+            }
+        } catch (e) {}
+    }
+
     /* ================= 3B. THI THU / 200-QUESTION EXAM SCENE SOLVER (lam-bai/thi-thu) ================= */
     async function solveCocosThiThu(scene, forceRun = false) {
         if (!scene) return false;
@@ -1411,7 +1472,7 @@
 
             const qId = q.id ?? qIdx;
             const qKey = `thithu:${qIdx}:${qId}`;
-            const cooldownMs = IOE.featureConfigs?.questionMode === 'turbo' ? 500 : 1800;
+            const cooldownMs = IOE.pacing?.getCooldownMs?.() ?? (IOE.featureConfigs?.questionMode === 'turbo' ? 300 : 900);
             if (!forceRun && IOE.state.lastAnsweredQuestKey === qKey && (Date.now() - (IOE.state.lastAnsweredAt || 0)) < cooldownMs) {
                 return false;
             }
@@ -1523,6 +1584,7 @@
                 IOE.state.lastAnsweredQuestKey = qKey;
                 IOE.state.lastAnsweredAt = Date.now();
                 IOE.toast(`⚡ [Thi Thử] Câu ${qIdx + 1}: ${matched.text}`, 1200);
+                prefetchThiThuNext(ttComp, qIdx + 1);
                 return true;
             }
 
@@ -1590,6 +1652,7 @@
                 IOE.state.lastAnsweredQuestKey = qKey;
                 IOE.state.lastAnsweredAt = Date.now();
                 IOE.toast(`✍️ [Thi Thử] Câu ${qIdx + 1}: ${vals.join(' | ')}`, 1200);
+                prefetchThiThuNext(ttComp, qIdx + 1);
                 return true;
             }
 
@@ -1637,6 +1700,7 @@
                 IOE.state.lastAnsweredQuestKey = qKey;
                 IOE.state.lastAnsweredAt = Date.now();
                 IOE.toast(`🧩 [Thi Thử] Sắp xếp câu ${qIdx + 1} (${clickOrder.length} thẻ)`, 1200);
+                prefetchThiThuNext(ttComp, qIdx + 1);
                 return true;
             }
 
@@ -1692,7 +1756,7 @@
 
             const qId = q.id ?? null;
             const qKey = `coc3:${String(qId ?? q.STT ?? '')}`;
-            const cooldownMs = IOE.featureConfigs?.questionMode === 'turbo' ? 700 : 2200;
+            const cooldownMs = IOE.pacing?.getCooldownMs?.() ?? (IOE.featureConfigs?.questionMode === 'turbo' ? 350 : 1000);
             if (!forceRun && IOE.state.lastAnsweredQuestKey === qKey && (Date.now() - (IOE.state.lastAnsweredAt || 0)) < cooldownMs) {
                 return false;
             }
@@ -2738,7 +2802,7 @@
                     IOE.state.questStartedAt = Date.now();
                     // Brief live-page frame settle so we never solve a half-rendered transition frame
                     if (!forceRun && typeof location !== 'undefined' && /^https?:$/i.test(location.protocol || '')) {
-                        await IOE.delay?.(320);
+                        await IOE.delay?.(IOE.featureConfigs?.questionMode === 'turbo' ? 70 : 140);
                         if (textComp && textComp.canClick === false) return false;
                         if (qModel && textComp?.questionModel && textComp.questionModel !== qModel && qId && textComp.questionModel.questionId !== qId) return false;
                     }
@@ -2892,10 +2956,10 @@
                                     }
                                 }
                             } else if (hasSeparateSubmit && !textComp) {
-                                await IOE.delay?.(320);
+                                await IOE.delay?.(IOE.pacing?.getSettleDelayMs?.() ?? 180);
                                 await clickCocosNode(separateSubmitNode);
                             } else if (separateNextNode && separateNextNode !== matchedBtn.node && !textComp) {
-                                await IOE.delay?.(320);
+                                await IOE.delay?.(IOE.pacing?.getSettleDelayMs?.() ?? 180);
                                 await clickCocosNode(separateNextNode);
                             }
                             if (audioUrl) IOE.state.lastMediaAudioConsumedBy = qKey;
