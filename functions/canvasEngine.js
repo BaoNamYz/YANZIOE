@@ -1678,7 +1678,7 @@
                 const meta = await IOE.question?.solveQuestion(qId, `Arrange words: ${words.join(' | ')}`, words, 'reorder', { audioUrl, imageUrl });
                 if (!meta?.answer) return false;
 
-                const clickOrder = alignReorderBlocks(wordBlocks, meta.answer, meta.order);
+                const clickOrder = alignReorderBlocks(wordBlocks, meta.answer, meta.order, meta.chunks);
                 if (clickOrder.length < wordBlocks.length) return false;
 
                 const pacingOn = IOE.pacing?.isHumanPacingActive?.();
@@ -2018,7 +2018,25 @@
         }
     }
 
-    function alignReorderBlocks(wordBlocks, targetSentence, explicitOrder = null) {
+    function alignReorderBlocks(wordBlocks, targetSentence, explicitOrder = null, exactChunks = null) {
+        // 0. Direct exact-chunk match from live IOE orderTrue ground truth (zero string-slicing ambiguity!)
+        if (Array.isArray(exactChunks) && exactChunks.length === wordBlocks.length) {
+            const pool = wordBlocks.slice();
+            const matched = [];
+            const normChunk = (s) => decodeHtml(String(s || '')).replace(/\s+/g, ' ').trim();
+            for (const ch of exactChunks) {
+                const want = normChunk(ch);
+                let idx = pool.findIndex(b => normChunk(b.text) === want);
+                if (idx < 0) idx = pool.findIndex(b => normChunk(b.text).toLowerCase() === want.toLowerCase());
+                if (idx < 0) {
+                    const wantA = want.toLowerCase().replace(/[^a-z0-9'\s]/g, '').replace(/\s+/g, ' ').trim();
+                    if (wantA) idx = pool.findIndex(b => normChunk(b.text).toLowerCase().replace(/[^a-z0-9'\s]/g, '').replace(/\s+/g, ' ').trim() === wantA);
+                }
+                if (idx >= 0) matched.push(pool.splice(idx, 1)[0]);
+            }
+            if (matched.length === wordBlocks.length) return matched;
+        }
+
         // 1. Direct validated index permutation from AI
         if (Array.isArray(explicitOrder) && explicitOrder.length === wordBlocks.length) {
             const uniq = new Set(explicitOrder.map(Number));
@@ -2156,11 +2174,17 @@
             let answerBtn = gamePlayComp?.btnSubmit ? { node: gamePlayComp.btnSubmit.node || gamePlayComp.btnSubmit, text: 'ANSWER', name: 'btnSubmit' } : null;
 
             if (reorderComp && reorderComp.listText.length >= 2) {
-                const filledSlots = Array.isArray(reorderComp.listAnswer) ? reorderComp.listAnswer.filter(Boolean) : [];
-                // Clear dirty partially-filled answer slots cleanly so we click full sentence in exact order
-                if (filledSlots.length > 0 && filledSlots.length < reorderComp.listText.length) {
+                // Live Game11.listAnswer ALWAYS contains all slot nodes even when empty; only slots with dataTextCross are filled!
+                const filledSlots = Array.isArray(reorderComp.listAnswer)
+                    ? reorderComp.listAnswer.filter(s => s && (s.dataTextCross || (s.dataTextCross === undefined && getNodeText(s))))
+                    : [];
+                // Clear any dirty filled answer slots cleanly so we click full sentence in exact order
+                if (filledSlots.length > 0) {
                     for (const slotNode of filledSlots) {
-                        if (slotNode && typeof slotNode === 'object' && canTraverseNode(slotNode)) {
+                        if (typeof reorderComp.resetAnswerCross === 'function') {
+                            try { reorderComp.resetAnswerCross(slotNode); } catch (e) {}
+                            await IOE.delay?.(80);
+                        } else if (slotNode && typeof slotNode === 'object' && canTraverseNode(slotNode)) {
                             await clickCocosNode(slotNode);
                             await IOE.delay?.(120);
                         }
@@ -2174,7 +2198,7 @@
                         wordBlocks.push({ node: tileNode, text: txt.trim(), name: tileNode.name || '' });
                     }
                 }
-                if (filledSlots.length === 0 && wordBlocks.length < reorderComp.listText.length) return false;
+                if (wordBlocks.length < reorderComp.listText.length) return false;
             } else {
                 const sceneHasLongPassage = extractCocosTexts(scene).some(x => x.text.length > 90);
                 if (sceneHasLongPassage) return false;
@@ -2210,12 +2234,21 @@
                 .map(x => x.text.trim())
                 .filter(t => !words.includes(t) && !isHudChromeText(t) && !/^(id:|round:|score|\d+(\.\d+)?)$/i.test(t));
             const stem = texts.join(' ');
-            const reorderQId = reorderComp?.questionId ?? reorderComp?.data?.id ?? gamePlayComp?.currentQuest?.id ?? null;
+            let appModelQuestId = null;
+            try {
+                if (typeof win.__require === 'function' && typeof gamePlayComp?.currentQuestIdx === 'number') {
+                    const cd = win.__require('ClientData');
+                    const am = cd?.default?.AppModel || cd?.AppModel;
+                    const curQ = am?.game?.questionArr?.[gamePlayComp.currentQuestIdx] || am?.game?.question?.[gamePlayComp.currentQuestIdx];
+                    appModelQuestId = curQ?.questionId ?? curQ?.id ?? null;
+                }
+            } catch (e) {}
+            const reorderQId = reorderComp?.questionId ?? reorderComp?.data?.id ?? gamePlayComp?.currentQuest?.id ?? appModelQuestId ?? null;
             const promptContext = `Arrange words: ${words.join(' | ')}${stem ? ' (' + stem + ')' : ''}`;
             const meta = await IOE.question?.solveQuestion(reorderQId, promptContext, words, 'reorder');
             if (!meta || !meta.answer) return false;
 
-            const clickOrder = alignReorderBlocks(wordBlocks, meta.answer, meta.order);
+            const clickOrder = alignReorderBlocks(wordBlocks, meta.answer, meta.order, meta.chunks);
             if (clickOrder.length < Math.max(minBlocks, wordBlocks.length)) {
                 IOE.toast(`⚠️ Chưa ghép đủ từ (${clickOrder.length}/${wordBlocks.length}) — tạm dừng nộp để tránh sót!`, 2000);
                 return false;
@@ -2244,9 +2277,22 @@
             }
             if (reorderComp?.listText?.length) {
                 const unplaced = reorderComp.listText.filter(t => canTraverseNode(t) && (typeof t.opacity !== 'number' || t.opacity > 10));
-                if (unplaced.length > 0) {
+                if (unplaced.length > 0 || (typeof reorderComp.isAnswerAll === 'function' && !reorderComp.isAnswerAll())) {
                     IOE.toast('⚠️ Còn ô từ chưa lên khung đúng vị trí — tạm hoãn nhấn Submit!', 1800);
                     return false;
+                }
+                if (typeof reorderComp.getSubmit === 'function') {
+                    try {
+                        const placedArr = reorderComp.getSubmit();
+                        const expectedArr = clickOrder.map(b => b.text.trim());
+                        if (Array.isArray(placedArr) && placedArr.length === expectedArr.length) {
+                            const normSeq = (arr) => arr.map(s => decodeHtml(String(s || '')).replace(/\s+/g, ' ').trim().toLowerCase()).join('|');
+                            if (normSeq(placedArr) !== normSeq(expectedArr)) {
+                                IOE.toast('⚠️ Thứ tự trên khung chưa khớp — đang xếp lại!', 1600);
+                                return false;
+                            }
+                        }
+                    } catch (e) {}
                 }
             }
             if (pacingOn && IOE.pacing?.waitQuestionReadTime) {

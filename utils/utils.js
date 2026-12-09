@@ -391,7 +391,7 @@
 
     let _devHarnessLicensed = false;
     const ioeState = {
-        version: '1.3.9',
+        version: '1.3.10',
         events,
         toast,
         delay,
@@ -439,6 +439,7 @@
             questions: new Map(),
             solvedMeta: new Map(),
             correctAnswers: new Map(),
+            reorderChunkMap: new Map(),
             clozeAnswers: {}
         },
         features: {

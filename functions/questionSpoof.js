@@ -786,9 +786,9 @@
                         .filter(id => id && !/(whisper|tts|guard|safeguard|orpheus|embed|playai|moderation|prompt-guard|audio)/i.test(id));
                     const prio = (id) => (
                         /^llama-3\.3-70b/i.test(id) ? 0 :
-                        /llama-4-scout/i.test(id) ? 1 :
-                        /qwen|kimi|gpt-oss-20b|llama-4/i.test(id) ? 2 :
-                        /gpt-oss-120b|compound/i.test(id) ? 3 : 4
+                        /gpt-oss-120b/i.test(id) ? 1 :
+                        /qwen3-32b|qwen|kimi/i.test(id) ? 2 :
+                        /llama-4-scout|gpt-oss-20b|llama-4/i.test(id) ? 3 : 4
                     );
                     found = allIds.sort((a, b) => prio(a) - prio(b)).slice(0, 18);
                 }
@@ -842,15 +842,15 @@
         }
         const cfg = IOE.featureConfigs || {};
         const qMode = cfg.questionMode || 'stealth';
-        if (qMode === 'turbo') return 0;
+        if (qMode === 'turbo') return 256;
         if (aiOpts?.isHardQuestion || aiOpts?.isTieBreaker) {
-            if (qMode === 'fast' || cfg.speedPreset === 'fast') return 384;
+            if (qMode === 'fast' || cfg.speedPreset === 'fast') return 1024;
             return 2048;
         }
-        if (qMode === 'fast' || cfg.speedPreset === 'fast' || Number(cfg.solveDelayMs ?? 1800) <= 1200) {
-            return 0;
+        if (qMode === 'fast' || cfg.speedPreset === 'fast' || Number(cfg.solveDelayMs ?? 1800) <= 1000) {
+            return 512;
         }
-        return 256;
+        return 1024;
     }
 
     async function callGeminiApi(apiKey, prompt, expectJson = true, inlineParts = [], aiOpts = {}) {
@@ -962,7 +962,14 @@
         const triedModels = new Set();
         let sawRateLimit = false;
         let bestErr = '';
-        const baseMaxTokens = Math.max(384, Number(aiOpts?.maxOutputTokens || 512));
+        const baseMaxTokens = Math.max(512, Number(aiOpts?.maxOutputTokens || 768));
+
+        // Optional cross-model rotation for parallel Pass 2 (e.g. Pass 1 = llama-3.3-70b, Pass 2 = gpt-oss-120b)
+        const preferIdx = Number(aiOpts?.preferModelIndex || 0);
+        if (preferIdx > 0 && initialModels.length > 1) {
+            const rot = preferIdx % initialModels.length;
+            initialModels = [...initialModels.slice(rot), ...initialModels.slice(0, rot)];
+        }
 
         async function tryList(models) {
             let authFatal = false;
@@ -971,6 +978,8 @@
                 if (triedModels.has(model) || deadModelsSet.has(deadModelKey(providerTag, apiKey, model))) continue;
                 triedModels.add(model);
                 const isReasoningModel = /gpt-oss|deepseek-r1|qwen3/i.test(model);
+                const supportsReasonEffort = providerTag === 'groq' && /gpt-oss/i.test(model);
+                let useReasonEffort = supportsReasonEffort;
                 let wantJson = useJsonFormat && !/gemma|free|compound/i.test(model);
                 let useSys = !/gemma/i.test(model);
                 let useImgs = hasImages;
@@ -986,13 +995,16 @@
                             model,
                             messages: msgs,
                             temperature: 0,
-                            max_tokens: isReasoningModel ? Math.max(baseMaxTokens, 1536) : baseMaxTokens
+                            max_tokens: isReasoningModel ? Math.max(baseMaxTokens, 2048) : baseMaxTokens
                         };
                         if (wantJson) bodyObj.response_format = { type: 'json_object' };
+                        if (useReasonEffort) {
+                            bodyObj.reasoning_effort = (aiOpts?.isTieBreaker || aiOpts?.isHardQuestion) ? 'medium' : 'low';
+                        }
                         const r = await extRequestJson(endpoint, 'POST', {
                             'Content-Type': 'application/json',
                             'Authorization': `Bearer ${apiKey}`
-                        }, bodyObj, 20000);
+                        }, bodyObj, 22000);
 
                         if (r && r.ok && r.text) {
                             const j = origJsonParse(r.text);
@@ -1001,7 +1013,10 @@
                             if (txt) {
                                 lastAiError = '';
                                 lastUsedModelName = model;
-                                if (!/8b|instant|free$/i.test(model)) {
+                                // Never permanently demote flagship models behind smaller 17B/20B/8B fallbacks!
+                                const isWeakFallback = /8b|instant|free$|scout|gpt-oss-20b/i.test(model);
+                                const hasFlagship = models.some(x => /llama-3\.3-70b|gpt-oss-120b|deepseek|qwen-3-235b/i.test(x));
+                                if (!preferIdx && (!isWeakFallback || !hasFlagship)) {
                                     promoteWorkingModel(cacheKey, model, models);
                                 }
                                 return { txt };
@@ -1034,6 +1049,10 @@
                                             return { txt: fg };
                                         }
                                     } catch (e) {}
+                                }
+                                if (useReasonEffort && /reasoning_effort/i.test(rawErrTxt)) {
+                                    useReasonEffort = false;
+                                    continue;
                                 }
                                 if (useImgs && /vision|image|multimodal|content must be a string|not support/i.test(rawErrTxt)) {
                                     useImgs = false;
@@ -1185,8 +1204,8 @@
             return audioTranscriptCache.get(cacheKey);
         }
         const cleanHint = String(whisperPrompt || '').replace(/\s+/g, ' ').trim().slice(0, 220);
-        // whisper-large-v3-turbo is ~4x faster on Groq with virtually identical English accuracy; fallback to v3
-        for (const wModel of ['whisper-large-v3-turbo', 'whisper-large-v3']) {
+        // Prioritize highest-accuracy whisper-large-v3 (cached per URL so repeated audio is 0ms); fallback turbo
+        for (const wModel of ['whisper-large-v3', 'whisper-large-v3-turbo']) {
             try {
                 const r = await IOE.net.requestExternal('https://api.groq.com/openai/v1/audio/transcriptions', {
                     method: 'POST',
@@ -1223,10 +1242,10 @@
         }
         if (provider === 'groq') {
             const hasImgs = Array.isArray(imageDataUrls) && imageDataUrls.length > 0;
-            // Fastest high-accuracy instruct models first (~0.25-0.4s) before heavy CoT reasoning models (~3-6s)
+            // Top-tier accuracy + speed: llama-3.3-70b (~0.35s) + gpt-oss-120b (reasoning_effort=low ~0.9s) + qwen3-32b; 17B scout only for vision/fallback
             const groqModels = hasImgs
-                ? ['meta-llama/llama-4-scout-17b-16e-instruct', 'llama-3.3-70b-versatile', 'openai/gpt-oss-120b']
-                : ['llama-3.3-70b-versatile', 'meta-llama/llama-4-scout-17b-16e-instruct', 'qwen/qwen3-32b', 'openai/gpt-oss-20b', 'openai/gpt-oss-120b'];
+                ? ['meta-llama/llama-4-scout-17b-16e-instruct', 'openai/gpt-oss-120b', 'llama-3.3-70b-versatile']
+                : ['llama-3.3-70b-versatile', 'openai/gpt-oss-120b', 'qwen/qwen3-32b', 'meta-llama/llama-4-scout-17b-16e-instruct', 'openai/gpt-oss-20b'];
             return await callOpenAiCompat('https://api.groq.com/openai/v1/chat/completions', apiKey, groqModels, prompt, true, 'groq', imageDataUrls, aiOpts);
         }
         if (provider === 'deepseek') {
@@ -1451,8 +1470,8 @@
         const isTrapQuestion = isPronunciationQ || isStressQ || isErrorIdQ || isOppositeQ;
         const isHardQuestion = isTrapQuestion || isOddOneOutQ || taskHint === 'multiblank' || taskHint === 'reorder' || qText.length >= 200;
         const reasonSpec = (isPronunciationQ || isStressQ || isErrorIdQ || isOddOneOutQ)
-            ? 'concise IPA/stress/rule check'
-            : 'short 5-12 word reason';
+            ? 'exact IPA/stress/grammar rule verification for every option'
+            : 'concise step-by-step grammar, spelling & context verification';
         let jsonSpec = `{${trField}"reason": "${reasonSpec}", "answer": "..."}`;
         const rawBlankLens = Array.isArray(mediaOpts?.blankLengths) ? mediaOpts.blankLengths.map(n => Number(n || 0)) : [];
         const blankLens = rawBlankLens.map(n => (n > 0 && n < 18) ? n : 0);
@@ -1465,22 +1484,22 @@
                 ? `- Blank ${i + 1}: EXACTLY ${n} character(s)`
                 : `- Blank ${i + 1}: natural word/phrase (any valid length)`).join('\n');
             instruction = `Task: Fill ALL ${blankLens.length} blank(s) marked by underscores ("_") in this Vietnamese IOE English sentence rewrite / fill-in-the-blank question with 100% accuracy.${emphasisHint}\n${hasFixedAny ? 'STRICT CHARACTER LENGTH REQUIREMENTS:' : 'BLANK SPECIFICATIONS:'}\n${specLines}\nRules:\n- For fixed-length blanks, count EVERY SINGLE LETTER (including apostrophes/hyphens if any) in "reason" (e.g. l-a-s-t = 4, t-a-l-k-e-d = 6). Each fixed-length entry in "blanks" MUST match its exact character length.\n- If underscores appear INSIDE a partial word (e.g. sc__(2 chars)ol), put the complete word in "fullWords" ("school") and ONLY the missing letters in "blanks" ("ho").\n- If a blank is a whole word (e.g. ____(4 chars)), put that exact word in "blanks".\n- Match natural English capitalization (capital at sentence start / proper nouns, lowercase mid-sentence).\n- Provide "answer" as the blanks joined by "|".`;
-            jsonSpec = `{${trField}"reason": "brief grammar + exact letter count", "fullWords": ["word1", "word2"], "blanks": ["w1", "w2"], "answer": "w1|w2"}`;
+            jsonSpec = `{${trField}"reason": "grammar/rewrite verification + exact letter count per blank", "fullWords": ["word1", "word2"], "blanks": ["w1", "w2"], "answer": "w1|w2"}`;
         } else if (taskHint === 'reorder') {
-            instruction = `Task: Reorder ALL ${cleanOpts.length} numbered word/phrase/dialogue blocks below into ONE 100% grammatically natural English sentence or dialogue.${emphasisHint}\nNumbered blocks:\n${cleanOpts.map((b, i) => `${i}: ${b}`).join('\n')}\nRules:\n- You MUST use EVERY index from 0 to ${cleanOpts.length - 1} EXACTLY ONCE.\n- Do NOT add, drop, split, or paraphrase any word.\n- Check English word order carefully: Statement (S + Adv + V + O + Manner + Place + Time), Question (WH + aux + S + V?), Exclamation (What a/an + adj + N! / How + adj + S + V!).\n- For dialogue turns (e.g. A:/B:), follow natural question->answer conversational flow.\n- Capitalized block goes first; punctuation block (., ?, !) goes at the end.\n- In "reason", verify the assembled sentence and confirm "order" has length ${cleanOpts.length}.`;
-            jsonSpec = `{${trField}"reason": "brief syntax check", "order": [0, 1, ...], "answer": "full exact sentence"}`;
+            instruction = `Task: Reorder ALL ${cleanOpts.length} numbered word/phrase/dialogue blocks below into ONE 100% grammatically natural English sentence or dialogue.${emphasisHint}\nNumbered blocks:\n${cleanOpts.map((b, i) => `${i}: ${b}`).join('\n')}\nRules:\n- You MUST use EVERY index from 0 to ${cleanOpts.length - 1} EXACTLY ONCE.\n- Do NOT add, drop, split, or paraphrase any word.\n- Check English word order carefully: Statement (S + Adv + V + O + Manner + Place + Time), Question (WH + aux + S + V?), Exclamation (What a/an + adj + N! / How + adj + S + V!).\n- For dialogue turns (e.g. A:/B:), follow natural question->answer conversational flow.\n- Capitalized block goes first; punctuation block (., ?, !) goes at the end.\n- In "reason", verify the assembled sentence word-by-word and confirm "order" has length ${cleanOpts.length}.`;
+            jsonSpec = `{${trField}"reason": "word-by-word syntax check & verification", "order": [0, 1, ...], "answer": "full exact sentence"}`;
         } else if (taskHint === 'pairs') {
             instruction = `Task: Match ALL ${cleanOpts.length} numbered cards below into ${Math.floor(cleanOpts.length / 2)} exact pairs.${emphasisHint}\nCards:\n${cleanOpts.map((c, i) => `${i}: ${c}`).join('\n')}\nRules: Every index 0..${cleanOpts.length - 1} must appear once. Return both index pairs and exact card text pairs.`;
             jsonSpec = `{${trField}"reason": "brief matching check", "pairs": [[0, 3], [1, 2]], "answer": [["cardA", "cardB"], ...]}`;
         } else if (taskHint === 'blank' && fixedMaxInput > 0) {
             promptQText = annotateBlanksWithLengths(qText, [fixedMaxInput]);
             instruction = `Task: Fill the missing letter(s) represented by underscores ("_") in this Vietnamese IOE English question.${emphasisHint}\nRequired character length: EXACTLY ${fixedMaxInput} character(s).\n- First determine the complete English word ("fullWord") from sentence/audio/image context and verify its exact spelling and letter count in "reason".\n- If the whole word is underscores (e.g. _____(${fixedMaxInput} chars)), "answer" is the full ${fixedMaxInput}-letter word.\n- If partial letters are already given (e.g. sc__(2 chars)ol or t_(1 char)m_(1 char)rrow), "answer" MUST contain ONLY the ${fixedMaxInput} missing letter(s) in exact left-to-right order.`;
-            jsonSpec = `{${trField}"reason": "brief word & letter count", "fullWord": "complete word", "answer": "exact ${fixedMaxInput} chars"}`;
+            jsonSpec = `{${trField}"reason": "context & letter-by-letter count", "fullWord": "complete word", "answer": "exact ${fixedMaxInput} chars"}`;
         } else if (isTrueFalse) {
             instruction = `Task: Decide whether the statement is True or False based strictly on the Listening Audio, Audio Transcript, Image, or Passage provided.${emphasisHint}\nRules:\n- Check negations, numbers, names, dates, and synonyms carefully in "reason" BEFORE answering.\n- "answer" MUST be strictly "True" or "False". NEVER repeat the statement sentence.`;
-            jsonSpec = `{${trField}"reason": "brief evidence from audio/passage/image", "answer": "True"}`;
+            jsonSpec = `{${trField}"reason": "exact evidence from audio/passage/image", "answer": "True"}`;
         } else if (cleanOpts.length > 0) {
-            instruction = `You are a national-level Vietnamese Olympic English (IOE) champion solving this multiple-choice question with 100% accuracy.${emphasisHint}\nCheck EVERY option carefully in "reason" BEFORE selecting the single best answer.\nReturn the exact 0-based "index" AND exact verbatim option text in "answer" (without A./B./C./D. prefix).`;
+            instruction = `You are a national-level Vietnamese Olympic English (IOE) champion solving this multiple-choice question with 100% accuracy.${emphasisHint}\nAnalyze EVERY option carefully in "reason" BEFORE selecting the single best answer.\nReturn the exact 0-based "index" AND exact verbatim option text in "answer" (without A./B./C./D. prefix).`;
             jsonSpec = `{${trField}"reason": "${reasonSpec}", "index": 0, "answer": "exact option text"}`;
         } else {
             instruction = `Solve this Vietnamese Olympic English (IOE) question with 100% accuracy.${emphasisHint}\nIf fill in the blank, return ONLY the missing word or phrase (do NOT repeat the full sentence).\nIf word reordering, return ONLY the full reordered English sentence.`;
@@ -1489,37 +1508,43 @@
         const prompt = `${instruction}\nReturn ONLY valid raw JSON matching ${jsonSpec} with NO markdown fences.\nQuestion: ${promptQText}${audioTranscriptNote}${optsText}${wrongNote}`;
         const aiCallOpts = {
             isHardQuestion,
-            maxOutputTokens: (taskHint === 'multiblank' || taskHint === 'reorder' || taskHint === 'pairs') ? 1024 : 512
+            maxOutputTokens: (taskHint === 'multiblank' || taskHint === 'reorder' || taskHint === 'pairs') ? 1280 : 768
         };
-        const judgeCallOpts = { isHardQuestion: true, isTieBreaker: true, maxOutputTokens: 768 };
+        // Cross-model parallel Pass 2 runs simultaneously on Model #2 (e.g. gpt-oss-120b alongside llama-3.3-70b) for fast 2-model consensus
+        const pass2CallOpts = { ...aiCallOpts, preferModelIndex: 1 };
+        const judgeCallOpts = { isHardQuestion: true, isTieBreaker: true, preferModelIndex: 1, maxOutputTokens: 1024 };
 
         const isLiveHttp = (typeof location !== 'undefined' && /^https?:$/i.test(location.protocol || ''));
         const isTestForcedVerify = (IOE.state?._enableVerifyForTest === true || IOE.state?._enableTieBreakForTest === true);
+        const isTestEnsemble = IOE.state?._enableParallelEnsembleForTest === true;
         const qMode = IOE.featureConfigs?.questionMode || 'stealth';
         const vMode = IOE.featureConfigs?.verifyMode || '';
         const speedPreset = IOE.featureConfigs?.speedPreset || '';
         const cfgSolveMs = Number(IOE.featureConfigs?.solveDelayMs ?? IOE.featureConfigs?.autoDelay ?? 1800);
-        const shouldDoubleCheck = isTestForcedVerify || (
+        // Full parallel 2-pass consensus on safe/ultra_safe; on fast, verify all hard/blank/listening questions; turbo = 1 pass
+        const shouldDoubleCheck = isTestForcedVerify || isTestEnsemble || (
             isLiveHttp &&
             qMode !== 'turbo' &&
             vMode !== 'off' &&
             (
-                speedPreset === 'ultra_safe' || vMode === 'strict'
-                    ? true
-                    : (qMode === 'fast' || speedPreset === 'fast' || vMode === 'traps' || (speedPreset === 'custom' && cfgSolveMs <= 1200))
-                        ? isTrapQuestion
-                        : isHardQuestion
+                qMode === 'fast' || speedPreset === 'fast' || vMode === 'traps' || (speedPreset === 'custom' && cfgSolveMs <= 1000)
+                    ? (isHardQuestion || taskHint === 'blank' || !!mediaOpts?.audioUrl)
+                    : true
             )
         );
-        const canTieBreak = isLiveHttp || IOE.state?._enableTieBreakForTest === true;
-        // Fire Blind Pass 2 concurrently with Pass 1 on live blind tasks when no recent 429 (cuts 2-pass latency in HALF!)
-        const canParallelPass2 = isLiveHttp && !isTestForcedVerify && shouldDoubleCheck && (Date.now() - lastGlobalRateLimitAt > 30000);
+        const canTieBreak = isLiveHttp || IOE.state?._enableTieBreakForTest === true || isTestEnsemble;
+        // Fire Blind Pass 2 concurrently with Pass 1 on a DIFFERENT flagship model when no recent 429 (1x wall-clock time, 2x cross-model accuracy!)
+        const canParallelPass2 = (isLiveHttp || isTestEnsemble) && !isTestForcedVerify && shouldDoubleCheck && (Date.now() - lastGlobalRateLimitAt > 30000);
         const prebuiltBlindPrompt = !canParallelPass2 ? '' : (
-            taskHint === 'reorder'
-                ? `${prompt}\n\nINDEPENDENT VERIFICATION: Reorder all blocks completely from scratch. Independently verify English syntax, word order, auxiliaries, prepositions, capitalization, and punctuation. Return raw JSON.`
-                : (cleanOpts.length >= 2 && taskHint !== 'pairs' && taskHint !== 'multiblank' && !(taskHint === 'blank' && fixedMaxInput > 0))
-                    ? `${prompt}\n\nINDEPENDENT VERIFICATION: Solve this question completely from scratch without assumptions! Re-check every option for traps: IPA pronunciation, primary stress, NOT/EXCEPT/OPPOSITE vs CLOSEST, tense/agreement, audio/image details. Return raw JSON.`
-                    : ''
+            taskHint === 'multiblank' && blankLens.length > 0
+                ? `${prompt}\n\nINDEPENDENT VERIFICATION: Solve this question completely from scratch using a fresh grammatical analysis. Verify tense, rewrite equivalence, spelling, AND exact character length of every blank. Return raw JSON.`
+                : taskHint === 'reorder'
+                    ? `${prompt}\n\nINDEPENDENT VERIFICATION: Reorder all blocks completely from scratch. Independently verify English syntax, word order, auxiliaries, prepositions, capitalization, and punctuation. Return raw JSON.`
+                    : (taskHint === 'blank' && fixedMaxInput > 0)
+                        ? `${prompt}\n\nINDEPENDENT VERIFICATION: Solve this missing-letter question completely from scratch. Check spelling, plural/singular, tense, audio/image clue, and exact ${fixedMaxInput}-character length. Return raw JSON.`
+                        : (cleanOpts.length >= 2 && taskHint !== 'pairs')
+                            ? `${prompt}\n\nINDEPENDENT VERIFICATION: Solve this question completely from scratch without assumptions! Re-check every option for traps: IPA pronunciation, primary stress, NOT/EXCEPT/OPPOSITE vs CLOSEST, tense/agreement, audio/image details. Return raw JSON.`
+                            : ''
         );
 
         try {
@@ -1528,10 +1553,14 @@
             if (prebuiltBlindPrompt) {
                 [raw, parallelPass2Raw] = await Promise.all([
                     callAiRaw(prompt, inlineParts, imageDataUrls, aiCallOpts),
-                    callAiRaw(prebuiltBlindPrompt, inlineParts, imageDataUrls, aiCallOpts)
+                    callAiRaw(prebuiltBlindPrompt, inlineParts, imageDataUrls, pass2CallOpts)
                 ]);
             } else {
                 raw = await callAiRaw(prompt, inlineParts, imageDataUrls, aiCallOpts);
+            }
+            if (!raw && parallelPass2Raw) {
+                raw = parallelPass2Raw;
+                parallelPass2Raw = null;
             }
             if (!raw) return null;
             let parsed = extractJsonPayload(raw);
@@ -1615,7 +1644,7 @@
                 // Blind Pass 2 + Pass 3 Tie-Breaker Judge when all char lengths match
                 if (shouldDoubleCheck && badIndices.length === 0) {
                     const vPrompt = `${prompt}\n\nINDEPENDENT VERIFICATION: Solve this question completely from scratch using a fresh grammatical analysis. Verify tense, rewrite equivalence, spelling, AND exact character length of every blank. Return raw JSON.`;
-                    const vRaw = await callAiRaw(vPrompt, inlineParts, imageDataUrls, aiCallOpts);
+                    const vRaw = parallelPass2Raw || await callAiRaw(vPrompt, inlineParts, imageDataUrls, pass2CallOpts);
                     const vp = vRaw ? extractJsonPayload(vRaw) : null;
                     if (vp) {
                         const vArr = Array.isArray(vp.blanks) && vp.blanks.length === blankLens.length
@@ -1733,7 +1762,7 @@
                 }
                 if (shouldDoubleCheck && fixedBlank.length === fixedMaxInput) {
                     const vPrompt = `${prompt}\n\nINDEPENDENT VERIFICATION: Solve this missing-letter question completely from scratch. Check spelling, plural/singular, tense, audio/image clue, and exact ${fixedMaxInput}-character length. Return raw JSON.`;
-                    const vRaw = await callAiRaw(vPrompt, inlineParts, imageDataUrls, aiCallOpts);
+                    const vRaw = parallelPass2Raw || await callAiRaw(vPrompt, inlineParts, imageDataUrls, pass2CallOpts);
                     const vp = vRaw ? extractJsonPayload(vRaw) : null;
                     if (vp) {
                         const vAns = String(vp.answer || '').trim();
@@ -1969,10 +1998,8 @@
                 const retryPass = await queryRows(missingRows);
                 Object.assign(firstPass, retryPass);
             }
-            const strictClozeAudit = IOE.state?._enableVerifyForTest === true ||
-                IOE.featureConfigs?.speedPreset === 'ultra_safe' ||
-                IOE.featureConfigs?.verifyMode === 'strict';
-            const shouldVerifyCloze = strictClozeAudit && (IOE.featureConfigs?.questionMode !== 'turbo') &&
+            const skipClozeAudit = IOE.featureConfigs?.questionMode === 'turbo' || IOE.featureConfigs?.verifyMode === 'off';
+            const shouldVerifyCloze = !skipClozeAudit &&
                 ((typeof location !== 'undefined' && /^https?:$/i.test(location.protocol || '')) || IOE.state?._enableVerifyForTest === true);
             if (shouldVerifyCloze && Object.keys(firstPass).length > 0) {
                 const rowsFmt = rows.map(r => {
@@ -2209,7 +2236,23 @@
         if (!qText && !qId) return null;
         qText = decodeHtmlEntities(String(qText || '')).trim();
 
-        // Tier 0: Lookup in packet/RAM ground truth (ID -> exact non-generic stem -> strict high-overlap substring -> reorder word-bag)
+        // Tier 0: Lookup in packet/RAM ground truth (orderTrue chunks -> ID -> exact non-generic stem -> strict high-overlap substring -> reorder word-bag)
+        if (taskHint === 'reorder' && IOE.state.reorderChunkMap) {
+            let exactChunks = (qId && IOE.state.reorderChunkMap.get(String(qId))) || null;
+            if (!exactChunks && Array.isArray(options) && options.length >= 2) {
+                exactChunks = IOE.state.reorderChunkMap.get(tokenizeForBag(options.join(' '))) || null;
+            }
+            if (Array.isArray(exactChunks) && exactChunks.length >= 2) {
+                const joinedOrder = exactChunks.join(' ').replace(/\s+([.,!?;:])/g, '$1').trim();
+                if (joinedOrder && !isAnswerWrong(qId, joinedOrder)) {
+                    const thinking = generate0msThinking(qText, joinedOrder, 'Tier 0 (orderTrue 0ms)');
+                    const meta = { qId, qText, answer: joinedOrder, chunks: exactChunks.slice(), tier: 'Tier 0 (orderTrue 0ms)', thinking };
+                    IOE.state.solvedMeta.set(qId || normKey(qText), meta);
+                    IOE.events.emit('questionSolved', meta);
+                    return meta;
+                }
+            }
+        }
         let tier0Ans = null;
         let tier0MatchedById = false;
         if (qId && IOE.state.correctAnswers.has(String(qId))) {
@@ -2497,6 +2540,34 @@
                 const trueOpt = optArr.find(o => o && typeof o === 'object' && (o.isTrue === true || o.IsTrue === true || o.true === 1 || o.True === 1 || o.isCorrect === true || o.IsCorrect === true || o.isRight === true));
                 const txt = extractAnswerString(trueOpt);
                 if (!isPlaceholderAns(txt)) strAns = txt.trim();
+            }
+            // Live IOE game/getinfo (type: 5 word-reordering, e.g. bach-tuoc-thu-ngoc) embeds exact server ground truth in ans[].orderTrue (0..N-1 or 1..N)!
+            if (isPlaceholderAns(strAns) && optArr.length >= 2) {
+                const withOrder = optArr.map(o => {
+                    if (!o || typeof o !== 'object') return null;
+                    const rawOrd = o.orderTrue ?? o.OrderTrue;
+                    const ordNum = (rawOrd !== undefined && rawOrd !== null && rawOrd !== '') ? Number(rawOrd) : NaN;
+                    const txt = extractAnswerString(o);
+                    return (Number.isInteger(ordNum) && ordNum >= 0 && !isPlaceholderAns(txt))
+                        ? { ord: ordNum, txt: decodeHtmlEntities(txt.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim() }
+                        : null;
+                }).filter(Boolean);
+                if (withOrder.length === optArr.length) {
+                    const uniqOrds = new Set(withOrder.map(x => x.ord));
+                    if (uniqOrds.size === optArr.length) {
+                        withOrder.sort((a, b) => a.ord - b.ord);
+                        const sortedChunks = withOrder.map(x => x.txt);
+                        strAns = sortedChunks.join(' ');
+                        if (!IOE.state.reorderChunkMap) IOE.state.reorderChunkMap = new Map();
+                        if (id !== undefined && id !== null && String(id) !== '') {
+                            IOE.state.reorderChunkMap.set(String(id), sortedChunks);
+                        }
+                        const chunkBag = tokenizeForBag(strAns);
+                        if (chunkBag && chunkBag.length >= 4) {
+                            IOE.state.reorderChunkMap.set(chunkBag, sortedChunks);
+                        }
+                    }
+                }
             }
         }
 

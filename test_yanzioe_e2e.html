@@ -2471,7 +2471,7 @@
                 log('78. Partial typing emits DOM "change" only once on final char & incomplete Cloze (2/6) never prematurely submits',
                     inputCount78 === 4 && changeCount78 === 1 && partialClozeSub78 === false);
 
-                // Test 79: Fast Groq routing (llama-3.3-70b first), 0ms 429 failover + cooldown & adaptive Gemini thinkingBudget (0 turbo / 256 safe simple)
+                // Test 79: Fast Groq routing (llama-3.3-70b -> gpt-oss-120b reasoning_effort=low), 0ms 429 failover + cooldown & adaptive Gemini thinkingBudget
                 window.IOE.state.correctAnswers.clear();
                 window.IOE.question.clearAiCache?.();
                 const prevKey79 = window.IOE.featureConfigs.apiKey;
@@ -2480,6 +2480,7 @@
                 const prevPreset79 = window.IOE.featureConfigs.speedPreset;
                 const prevSolve79 = window.IOE.featureConfigs.solveDelayMs;
                 const groqSeq79 = [];
+                let ossEffort79 = '';
                 window.IOE.featureConfigs.apiKey = 'gsk_speed_test_79';
                 window.fetch = async (url, opts) => {
                     const body = JSON.parse(opts?.body || '{}');
@@ -2487,6 +2488,7 @@
                     if (body.model === 'llama-3.3-70b-versatile') {
                         return { ok: false, status: 429, text: async () => '{"error":{"message":"rate limit"}}' };
                     }
+                    if (body.model === 'openai/gpt-oss-120b') ossEffort79 = body.reasoning_effort || '';
                     return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content: JSON.stringify({ reason: 'fast', index: 0, answer: 'blue' }) } }] }) };
                 };
                 const t79Start = Date.now();
@@ -2494,7 +2496,7 @@
                 const r79b = await window.IOE.question.solveQuestion('q_79_b', 'Sea color?', ['blue', 'green']);
                 const t79Elapsed = Date.now() - t79Start;
 
-                // Adaptive Gemini thinkingBudget: 0 on turbo, 256 on safe simple question
+                // Adaptive Gemini thinkingBudget: 256 on turbo, 1024 on safe simple question
                 const budgets79 = [];
                 window.IOE.featureConfigs.apiKey = 'AIzaSySpeedBudget79';
                 window.fetch = async (url, opts) => {
@@ -2512,12 +2514,13 @@
                 window.IOE.featureConfigs.questionMode = prevMode79;
                 window.IOE.featureConfigs.speedPreset = prevPreset79;
                 window.IOE.featureConfigs.solveDelayMs = prevSolve79;
-                log('79. Groq prioritizes llama-3.3-70b, fails over 429 in <400ms with cooldown & Gemini adapts thinkingBudget (0 turbo / 256 safe simple)',
+                log('79. Groq prioritizes llama-3.3-70b -> gpt-oss-120b (reasoning_effort=low), fails over 429 in <400ms & Gemini adapts thinkingBudget (256/1024)',
                     groqSeq79[0] === 'llama-3.3-70b-versatile' &&
-                    groqSeq79[1] === 'meta-llama/llama-4-scout-17b-16e-instruct' &&
-                    groqSeq79[2] === 'meta-llama/llama-4-scout-17b-16e-instruct' &&
+                    groqSeq79[1] === 'openai/gpt-oss-120b' &&
+                    groqSeq79[2] === 'openai/gpt-oss-120b' &&
+                    ossEffort79 === 'low' &&
                     r79a?.answer === 'blue' && r79b?.answer === 'blue' && t79Elapsed < 400 &&
-                    budgets79[0] === 0 && budgets79[1] === 256);
+                    budgets79[0] === 256 && budgets79[1] === 1024);
 
                 // Test 80: prefetchQuestion warms aiSolvedCache for 0ms next-question solve & recordAdaptiveMistake invalidates cache
                 window.IOE.state.correctAnswers.clear();
@@ -2543,8 +2546,140 @@
                     prefOk80 === true && hit80?.answer === 'apple' && callsAfterHit80 === 1 &&
                     netCalls80 === 2 && afterMistake80?.answer === 'banana');
 
+                // Test 81: Live ioe.vn bach-tuoc-thu-ngoc (game/getinfo orderTrue 0-based & 1-based, all-zero rejection, Game11 dirty dataTextCross reset & 0ms solve!)
+                window.IOE.state.correctAnswers.clear();
+                window.IOE.state.reorderChunkMap?.clear();
+                window.IOE.question.clearAiCache?.();
+                window.IOE.question.parsePacket({
+                    game: {
+                        question: [
+                            {
+                                id: 1502731, type: 5, tans: [],
+                                ans: [
+                                    { content: 'sleeping.', orderTrue: 5 },
+                                    { content: 'When I', orderTrue: 0 },
+                                    { content: 'he', orderTrue: 3 },
+                                    { content: 'arrived', orderTrue: 1 },
+                                    { content: 'was still', orderTrue: 4 },
+                                    { content: 'at this house,', orderTrue: 2 }
+                                ]
+                            },
+                            {
+                                id: 46062, type: 5, tans: [],
+                                ans: [
+                                    { content: 'finish her work.', orderTrue: 5 },
+                                    { content: 'Alice wishes', orderTrue: 1 },
+                                    { content: 'night to', orderTrue: 4 },
+                                    { content: 'she had had', orderTrue: 2 },
+                                    { content: 'more time last', orderTrue: 3 }
+                                ]
+                            },
+                            {
+                                id: 999001, type: 5, tans: [],
+                                ans: [
+                                    { content: 'fakeA', orderTrue: 0 },
+                                    { content: 'fakeB', orderTrue: 0 }
+                                ]
+                            }
+                        ]
+                    }
+                });
+                const fakeZeroRejected81 = !window.IOE.state.correctAnswers.has('999001');
+                const prevKey81 = window.IOE.featureConfigs.apiKey;
+                const prevFetch81 = window.fetch;
+                let aiCalls81 = 0;
+                window.IOE.featureConfigs.apiKey = 'gsk_zero_call_81';
+                window.fetch = async () => { aiCalls81++; throw new Error('Must solve via orderTrue at 0ms!'); };
+
+                let submitted81 = '';
+                function Btn81(evs) { this.interactable = true; this.clickEvents = evs || []; }
+                const chunks81 = ['finish her work.', 'night to', 'Alice wishes', 'more time last', 'she had had'];
+                const slots81 = chunks81.map((_, i) => ({ name: 'slot_' + i, active: true, activeInHierarchy: true, dataTextCross: null, children: [] }));
+                const g11Comp81 = {
+                    _enableClick: true,
+                    listAnswer: slots81,
+                    listText: [],
+                    resetAnswerCross(slot) {
+                        if (slot?.dataTextCross) {
+                            slot.dataTextCross.opacity = 255;
+                            slot.dataTextCross = null;
+                        }
+                    },
+                    isAnswerAll() { return this.listAnswer.every(s => !!s.dataTextCross); },
+                    getSubmit() { return this.listAnswer.map(s => s.dataTextCross ? s.dataTextCross._string : ''); }
+                };
+                const tiles81 = chunks81.map((txt, idx) => {
+                    const node = { name: 'tile_' + idx, active: true, activeInHierarchy: true, visible: true, opacity: 255, _string: txt, children: [], convertToWorldSpaceAR: () => ({ x: 100 + idx * 90, y: 120 }) };
+                    const b = new Btn81([{
+                        emit() {
+                            if (node.opacity < 255) return;
+                            const empty = g11Comp81.listAnswer.find(s => !s.dataTextCross);
+                            if (empty) { empty.dataTextCross = node; node.opacity = 1; }
+                        }
+                    }]);
+                    node._components = [b];
+                    node.getComponent = (t) => (t === Btn81 || t === 'cc.Button') ? b : null;
+                    return node;
+                });
+                g11Comp81.listText = tiles81;
+                // Simulate dirty pre-filled slot 0 with wrong tile ("finish her work.")
+                slots81[0].dataTextCross = tiles81[0];
+                tiles81[0].opacity = 1;
+
+                const subNode81 = { name: 'btnSubmit', active: true, activeInHierarchy: true, visible: true, opacity: 255, children: [], convertToWorldSpaceAR: () => ({ x: 500, y: 60 }) };
+                const subBtn81 = new Btn81([{ emit() { if (g11Comp81.isAnswerAll()) submitted81 = g11Comp81.getSubmit().join(' '); } }]);
+                subBtn81.node = subNode81;
+                subNode81._components = [subBtn81];
+                subNode81.getComponent = (t) => (t === Btn81 || t === 'cc.Button') ? subBtn81 : null;
+                const gp81 = { btnSubmit: subBtn81, currentQuestIdx: 1, quest: g11Comp81 };
+                window.cc = {
+                    winSize: { width: 1015, height: 955 }, Button: Btn81,
+                    Component: { EventHandler: { emitEvents(evs, e) { for (const ev of evs) ev.emit([e]); } } },
+                    director: { getRunningScene: () => ({ active: true, activeInHierarchy: true, _components: [gp81, g11Comp81], children: [...tiles81, subNode81] }) }
+                };
+                const ok81 = await window.IOE.canvas.solveCocosWordReordering(window.cc.director.getRunningScene());
+                const ans0_81 = window.IOE.state.correctAnswers.get('1502731');
+                delete window.cc;
+                window.fetch = prevFetch81;
+                window.IOE.featureConfigs.apiKey = prevKey81;
+                log('81. Live bach-tuoc-thu-ngoc orderTrue (0/1-based) solves Game11 in 0ms (0 AI calls), clears dirty dataTextCross & verifies getSubmit()',
+                    fakeZeroRejected81 && aiCalls81 === 0 && ok81 === true &&
+                    ans0_81 === 'When I arrived at this house, he was still sleeping.' &&
+                    submitted81 === 'Alice wishes she had had more time last night to finish her work.');
+
+                // Test 82: Cross-model parallel ensemble on Groq (llama-3.3-70b + gpt-oss-120b in parallel + Tie-Breaker Judge)
+                window.IOE.state.correctAnswers.clear();
+                window.IOE.question.clearAiCache?.();
+                const prevKey82 = window.IOE.featureConfigs.apiKey;
+                const prevFetch82 = window.fetch;
+                const prevMode82 = window.IOE.featureConfigs.questionMode;
+                const models82 = [];
+                window.IOE.featureConfigs.apiKey = 'gsk_ensemble_test_82';
+                window.IOE.featureConfigs.questionMode = 'stealth';
+                window.IOE.state._enableParallelEnsembleForTest = true;
+                window.fetch = async (url, opts) => {
+                    const body = JSON.parse(opts?.body || '{}');
+                    models82.push(body.model);
+                    const userTxt = JSON.stringify(body.messages || '');
+                    if (userTxt.includes('TIE-BREAKER JUDGE')) {
+                        return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content: JSON.stringify({ reason: 'wish past requires had had', index: 1, answer: 'had had' }) } }] }) };
+                    }
+                    if (body.model === 'llama-3.3-70b-versatile') {
+                        return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content: JSON.stringify({ reason: 'wrong past simple', index: 0, answer: 'had' }) } }] }) };
+                    }
+                    return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content: JSON.stringify({ reason: 'wish + past perfect', index: 1, answer: 'had had' }) } }] }) };
+                };
+                const r82 = await window.IOE.question.solveQuestion('q_ens_82', 'Alice wishes she ___ more time last night.', ['had', 'had had', 'has', 'have']);
+                window.IOE.state._enableParallelEnsembleForTest = false;
+                window.IOE.featureConfigs.questionMode = prevMode82;
+                window.fetch = prevFetch82;
+                window.IOE.featureConfigs.apiKey = prevKey82;
+                log('82. Cross-model parallel ensemble runs llama-3.3-70b + gpt-oss-120b concurrently & Tie-Breaker resolves disagreement accurately',
+                    models82.includes('llama-3.3-70b-versatile') && models82.includes('openai/gpt-oss-120b') &&
+                    models82.length === 3 && r82?.answer === 'had had' && r82?.index === 1);
+
                 // Final summary
-                const allPassed = failCount === 0 && passCount >= 82;
+                const allPassed = failCount === 0 && passCount >= 84;
                 document.title = allPassed ? 'YANZIOE_E2E_PASSED' : 'YANZIOE_E2E_FAILED';
                 log(`\n🎉 SUMMARY: ${passCount} PASSED, ${failCount} FAILS. STATUS: ${document.title}`, allPassed);
             } catch (err) {
