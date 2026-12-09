@@ -1,4 +1,4 @@
-/* YANZIOE VIP v1.3.7 */
+/* YANZIOE VIP v1.3.8 */
 (function() {
     const _w = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
     const _sym = Symbol.for('yanz.ioe.core');
@@ -394,7 +394,7 @@
 
     let _devHarnessLicensed = false;
     const ioeState = {
-        version: '1.3.7',
+        version: '1.3.8',
         events,
         toast,
         delay,
@@ -1945,10 +1945,13 @@
     }
 
     async function extRequestJson(endpoint, method = 'POST', headers = {}, payloadObj = null, timeoutMs = 18000) {
+        if (IOE.state) IOE.state.lastPacingHeartbeat = Date.now();
         const reqExt = IOE.net?.requestExternal;
         const bodyStr = (method === 'GET' || payloadObj === null) ? undefined : JSON.stringify(payloadObj);
         if (reqExt) {
-            return await reqExt(endpoint, { method, headers, body: bodyStr, timeoutMs });
+            const res = await reqExt(endpoint, { method, headers, body: bodyStr, timeoutMs });
+            if (IOE.state) IOE.state.lastPacingHeartbeat = Date.now();
+            return res;
         }
         const ctrl = new AbortController();
         const tm = IOE.timers?.setTimeout ? IOE.timers.setTimeout(() => ctrl.abort(), timeoutMs) : setTimeout(() => ctrl.abort(), timeoutMs);
@@ -1958,6 +1961,7 @@
             const res = await fetch(endpoint, init);
             return { ok: res.ok, status: res.status, text: await res.text() };
         } finally {
+            if (IOE.state) IOE.state.lastPacingHeartbeat = Date.now();
             if (IOE.timers?.clearTimeout) IOE.timers.clearTimeout(tm); else clearTimeout(tm);
         }
     }
@@ -2634,9 +2638,24 @@
         const prompt = `${instruction}\nReturn ONLY valid raw JSON matching ${jsonSpec} with NO markdown fences.\nQuestion: ${promptQText}${audioTranscriptNote}${optsText}${wrongNote}`;
 
         try {
-            const raw = await callAiRaw(prompt, inlineParts, imageDataUrls);
+            let raw = await callAiRaw(prompt, inlineParts, imageDataUrls);
             if (!raw) return null;
-            const parsed = extractJsonPayload(raw);
+            let parsed = extractJsonPayload(raw);
+            // Guard against truncated/broken JSON responses — NEVER auto-fill partial reasoning text!
+            if (!parsed && /[{"]|\breason\b|\banswer\b/i.test(raw)) {
+                const retryRaw = await callAiRaw(`${prompt}\n\nIMPORTANT: Your previous response was truncated/invalid JSON. Keep "reason" concise (under 25 words) and output COMPLETE valid raw JSON.`, inlineParts, imageDataUrls);
+                if (retryRaw) {
+                    const retryParsed = extractJsonPayload(retryRaw);
+                    if (retryParsed) {
+                        raw = retryRaw;
+                        parsed = retryParsed;
+                    }
+                }
+                if (!parsed) {
+                    lastAiError = 'AI phản hồi chưa trọn vẹn (tạm dừng điền để tránh sai)';
+                    return null;
+                }
+            }
             let extracted = '';
             let aiReason = '';
             let aiOrder = null;
@@ -2657,8 +2676,15 @@
                 const v = parsed.answer;
                 extracted = Array.isArray(v) ? JSON.stringify(v) : String(v || '').trim();
             }
-            if (!extracted) {
-                extracted = stripReasoningTags(raw).replace(/```json|```/gi, '').replace(/^[\s"'{}]+|[\s"'{}]+$/g, '').trim();
+            if (!extracted && !parsed) {
+                const fallbackClean = stripReasoningTags(raw).replace(/```json|```/gi, '').replace(/^[\s"'{}]+|[\s"'{}]+$/g, '').trim();
+                if (fallbackClean && fallbackClean.length <= 140 && !/[\r\n].*[\r\n]/.test(fallbackClean) && !/["']\s*:\s*/.test(fallbackClean)) {
+                    extracted = fallbackClean;
+                }
+            }
+            if (!extracted && aiIndex === null && !aiBlanks && !aiOrder && !aiPairs) {
+                lastAiError = 'AI chưa trả về đáp án hợp lệ (tạm dừng điền)';
+                return null;
             }
 
             const isLiveHttp = (typeof location !== 'undefined' && /^https?:$/i.test(location.protocol || ''));
@@ -2730,6 +2756,10 @@
                             }
                         }
                     }
+                }
+                if (badIndices.length > 0) {
+                    lastAiError = `Chưa đủ hoặc sai độ dài ô trống (#${badIndices.map(i => i + 1).join(', #')}) — tạm dừng điền`;
+                    return null;
                 }
                 return { answer: aligned.join('|'), blanks: aligned, reason: aiReason };
             }
@@ -2848,12 +2878,22 @@
             }
 
             const syncOptIndex = (ansStr, fallbackIdx) => {
-                const normA = decodeHtmlEntities(String(ansStr || '')).replace(/\[([^\]]+)\]/g, '$1').trim().toLowerCase();
-                const found = cleanOpts.findIndex(o => decodeHtmlEntities(o).replace(/\[([^\]]+)\]/g, '$1').trim().toLowerCase() === normA);
+                const normA = decodeHtmlEntities(String(ansStr || '')).replace(/\[([^\]]+)\]/g, '$1').replace(/[.!?;:,]+$/, '').replace(/\s+/g, ' ').trim().toLowerCase();
+                const found = cleanOpts.findIndex(o => decodeHtmlEntities(o).replace(/\[([^\]]+)\]/g, '$1').replace(/[.!?;:,]+$/, '').replace(/\s+/g, ' ').trim().toLowerCase() === normA);
                 return found >= 0 ? found : fallbackIdx;
             };
             let finalAns = resolveOptionAnswer(extracted, cleanOpts, aiIndex);
             aiIndex = syncOptIndex(finalAns, aiIndex);
+            // Reject unmatched garbage on MCQ/TrueFalse so we NEVER click or type a bogus string
+            if (cleanOpts.length >= 2) {
+                const matchedIdx = syncOptIndex(finalAns, null);
+                if (matchedIdx === null || matchedIdx < 0 || matchedIdx >= cleanOpts.length) {
+                    lastAiError = `AI trả đáp án không khớp lựa chọn ("${String(finalAns || '').slice(0, 32)}") — tạm dừng chọn`;
+                    return null;
+                }
+                aiIndex = matchedIdx;
+                finalAns = cleanOpts[matchedIdx];
+            }
             // Blind Pass 2 + Pass 3 Tie-Breaker Judge on MC/TrueFalse/Pronunciation/Stress/Error-ID questions
             if (shouldDoubleCheck && cleanOpts.length >= 2 && finalAns) {
                 const vPrompt = `${prompt}\n\nINDEPENDENT VERIFICATION: Solve this question completely from scratch without assumptions! Re-check every option for traps: IPA pronunciation, primary stress, NOT/EXCEPT/OPPOSITE vs CLOSEST, tense/agreement, audio/image details. Return raw JSON.`;
@@ -3594,7 +3634,11 @@
         try {
             const s = String(u || '').trim();
             if (/\.(mp3|wav|ogg|m4a)(\?|$)/i.test(s) && !/(sfx|click|correct|wrong|bgm|music|effect|applause|fail|win|button|hover|pop)/i.test(s)) {
-                IOE.state.lastMediaAudioUrl = resolveAbsoluteMediaUrl(s);
+                const absU = resolveAbsoluteMediaUrl(s);
+                if (absU !== IOE.state.lastMediaAudioUrl) {
+                    IOE.state.lastMediaAudioConsumedBy = null;
+                }
+                IOE.state.lastMediaAudioUrl = absU;
                 IOE.state.lastMediaAudioAt = Date.now();
             }
         } catch (e) {}
@@ -4245,6 +4289,10 @@
         const { gamePlayComp, clozeComp: rawClozeComp, dienDoanVanComp, thiThuSceneComp, dialogueSortComp, fixSentenceComp, coc3UiQuestComp } = inspectIoeGameComponents(scene);
         if (!rawClozeComp && (dienDoanVanComp || thiThuSceneComp?.nQA?.active || dialogueSortComp?.nQA?.active || fixSentenceComp || coc3UiQuestComp)) return false;
         const clozeComp = rawClozeComp || ((gamePlayComp?.quest?.contentAnswer && gamePlayComp?.quest?.txtQuestion && !Array.isArray(gamePlayComp.quest.results)) ? gamePlayComp.quest : null);
+        const clozeLockObj = clozeComp || scene;
+        if (clozeLockObj._yanzClozeBusy) return false;
+        clozeLockObj._yanzClozeBusy = true;
+        try {
         const allTexts = extractCocosTexts(scene);
         if (allTexts.length === 0 && !clozeComp) return false;
 
@@ -4395,7 +4443,8 @@
                     else await IOE.delay?.(IOE.featureConfigs?.questionMode === 'turbo' ? 75 : 150);
                 } catch (e) {}
             }
-            if (matchedCount >= Math.min(totalBlanks, validRows.length) && matchedCount > 0 && stepFilled === 0) {
+            const validRecordedCount = Array.isArray(clozeComp?.results) ? clozeComp.results.filter(Boolean).length : 0;
+            if (matchedCount >= totalBlanks && validRecordedCount >= totalBlanks && stepFilled === 0) {
                 alreadyAllDone = true;
             }
             return stepFilled;
@@ -4440,16 +4489,20 @@
             await solveVisibleRows();
         }
 
-        const totalFilledNow = clickedRowNumbers.size;
+        const totalFilledNow = Math.max(
+            clickedRowNumbers.size,
+            Array.isArray(clozeComp?.results) ? clozeComp.results.filter(Boolean).length : 0
+        );
         if (filledCount > 0) {
-            IOE.toast(`🎉 Đã điền ${filledCount}/${totalBlanks} đáp án Cloze Test!`, 2400);
+            IOE.toast(`🎉 Đã điền ${totalFilledNow}/${totalBlanks} đáp án Cloze Test!`, 2400);
         }
 
-        // Auto-click Submit once all Cloze rows are filled and a Submit button or confirmSubmit() exists
+        // Auto-click Submit ONLY when ALL blanks are genuinely filled (NEVER submit partial Cloze!)
         const submitNode = gamePlayComp?.btnSubmit?.node || gamePlayComp?.btnSubmit || clozeComp?.btnSubmit?.node || clozeComp?.btnSubmit || null;
         const canConfirmSubmit = !submitNode && typeof gamePlayComp?.confirmSubmit === 'function' && !gamePlayComp.isEndGame;
         const clozeSig = passageText.slice(0, 64);
-        if ((totalFilledNow >= totalBlanks || alreadyAllDone) && IOE.state._lastSubmittedCloze !== clozeSig) {
+        const allClozeReady = totalFilledNow >= totalBlanks && gamePlayComp?.isAnswerAllQuest !== false;
+        if ((allClozeReady || (alreadyAllDone && totalFilledNow >= totalBlanks)) && IOE.state._lastSubmittedCloze !== clozeSig) {
             if (submitNode && canTraverseNode(submitNode)) {
                 if (IOE.pacing?.isHumanPacingActive?.() && IOE.pacing?.waitUntilMinElapsed) {
                     await IOE.pacing.waitUntilMinElapsed(IOE.pacing.getMinExamSeconds(totalBlanks), 'nộp bài Cloze Test');
@@ -4481,6 +4534,9 @@
             }
         }
         return filledCount > 0;
+        } finally {
+            clozeLockObj._yanzClozeBusy = false;
+        }
     }
 
     /* ================= 3. DISPATCH CANVAS CLICK, KEYBOARD & EDITBOX ================= */
@@ -4498,7 +4554,7 @@
         } catch (e) {}
     }
 
-    function setDomInputValue(el, value) {
+    function setDomInputValue(el, value, emitChange = true) {
         if (!el) return;
         try {
             const proto = el.tagName === 'TEXTAREA' ? win.HTMLTextAreaElement?.prototype : win.HTMLInputElement?.prototype;
@@ -4509,7 +4565,7 @@
             if (desc && typeof desc.set === 'function') desc.set.call(el, value);
             else el.value = value;
             el.dispatchEvent(new Event('input', { bubbles: true }));
-            el.dispatchEvent(new Event('change', { bubbles: true }));
+            if (emitChange) el.dispatchEvent(new Event('change', { bubbles: true }));
         } catch (e) {}
     }
 
@@ -4693,7 +4749,7 @@
         const cc = win.cc;
         try {
             ebComp.string = str;
-            if (ebComp._impl?._elem) setDomInputValue(ebComp._impl._elem, str);
+            if (ebComp._impl?._elem) setDomInputValue(ebComp._impl._elem, str, emitEnd);
             if (typeof ebComp._updateStringLabel === 'function') ebComp._updateStringLabel();
             if (cc?.Component?.EventHandler?.emitEvents) {
                 if (Array.isArray(ebComp.textChanged) && ebComp.textChanged.length > 0) {
@@ -4843,6 +4899,7 @@
 
             ddvRef = dienDoanVanComp;
             ddvRef._yanzBusy = true;
+            const autoWasOnDdv = !!IOE.features?.autoAnswer;
 
             const meta = await IOE.question?.solveQuestion(
                 qId,
@@ -4880,9 +4937,23 @@
                 }
             }
 
+            // Re-verify question did NOT change and autoAnswer wasn't disabled mid-solve while AI/pacing was awaiting
+            if (!forceRun && autoWasOnDdv && !IOE.features?.autoAnswer) return false;
+            if (textComp && textComp.canClick === false) return false;
+            if (qModel && textComp?.questionModel && textComp.questionModel !== qModel && qId && textComp.questionModel.questionId !== qId) {
+                return false;
+            }
+            if (dienDoanVanComp.node && !canTraverseNode(dienDoanVanComp.node)) return false;
+
             for (let i = 0; i < boxes.length; i++) {
                 await populateCocosEditBoxHuman(boxes[i].node, boxes[i].eb, vals[i]);
                 if (i < boxes.length - 1) await IOE.pacing?.waitFillStep?.('blank');
+            }
+            // Verify EVERY EditBox is completely populated before touching Submit!
+            const allPopulated = boxes.every((b, i) => String(b.eb.string || '') === String(vals[i]));
+            if (!allPopulated || (typeof dienDoanVanComp.isAnswerAll === 'function' && !dienDoanVanComp.isAnswerAll())) {
+                IOE.toast('⚠️ Ô trống chưa điền đủ sau khi gõ — tạm dừng nộp!', 2000);
+                return false;
             }
             // Sync inputTxt for dao-kho-bau / AudioContent / ImageContent without calling updateQuestContent (which resets DienDoanVan!)
             if (textComp && typeof textComp.inputTxt === 'string') {
@@ -4893,6 +4964,10 @@
 
             if (IOE.pacing?.waitFillStep) await IOE.pacing.waitFillStep('submit');
             else await IOE.delay?.(220);
+            // Final stale-question check right before clicking Submit
+            if (qModel && textComp?.questionModel && textComp.questionModel !== qModel && qId && textComp.questionModel.questionId !== qId) {
+                return false;
+            }
             const submitBtnComp = textComp?.buttons?.find?.(b => b?.btnIdx === 6 && b.node && canTraverseNode(b.node));
             if (submitBtnComp?.node) {
                 await clickCocosNode(submitBtnComp.node);
@@ -5203,6 +5278,7 @@
 
             ttRef = ttComp;
             ttRef._yanzBusy = true;
+            const autoWasOnTT = !!IOE.features?.autoAnswer;
             IOE.state.lastEngine = 'Cocos2d (Thi Thử)';
 
             // 1. Multiple Choice (nABCD / type 10)
@@ -5263,6 +5339,7 @@
                         await IOE.pacing.waitUntilMinElapsed(IOE.pacing.getMinExamSeconds(totalQ), 'nộp bài Thi thử');
                     }
                 }
+                if ((!forceRun && autoWasOnTT && !IOE.features?.autoAnswer) || Number(ttComp.t || 0) !== qIdx || ttComp.wait || ttComp.end) return false;
                 const targetNode = matched.btnNode || { value: matched.raw };
                 if (targetNode.value === undefined) targetNode.value = matched.raw;
                 if (typeof ttComp.onClickABCD === 'function') {
@@ -5317,6 +5394,7 @@
                         await IOE.pacing.waitUntilMinElapsed(IOE.pacing.getMinExamSeconds(totalQ), 'nộp bài Thi thử');
                     }
                 }
+                if ((!forceRun && autoWasOnTT && !IOE.features?.autoAnswer) || Number(ttComp.t || 0) !== qIdx || ttComp.wait || ttComp.end) return false;
                 if (!Array.isArray(ttComp.myAns) || ttComp.myAns.length < activeEbs.length) {
                     ttComp.myAns = new Array(activeEbs.length).fill('');
                 }
@@ -5329,8 +5407,12 @@
                     });
                     if (i < activeEbs.length - 1) await IOE.pacing?.waitFillStep?.('blank');
                 }
+                if (Number(ttComp.t || 0) !== qIdx || ttComp.wait || ttComp.end) return false;
+                const allFilledTT = activeEbs.every((eb, i) => String(eb.string || '') === String(vals[i]));
+                if (!allFilledTT) return false;
                 if (IOE.pacing?.waitFillStep) await IOE.pacing.waitFillStep('submit');
                 else await IOE.delay?.(180);
+                if (Number(ttComp.t || 0) !== qIdx || ttComp.wait || ttComp.end) return false;
                 if (typeof ttComp.onClickAnswerFill === 'function') ttComp.onClickAnswerFill();
                 IOE.state.lastAnsweredQuestKey = qKey;
                 IOE.state.lastAnsweredAt = Date.now();
@@ -5479,6 +5561,7 @@
 
             uiRef = uiComp;
             uiRef._yanzBusy = true;
+            const autoWasOnC3 = !!IOE.features?.autoAnswer;
 
             const meta = await IOE.question?.solveQuestion(
                 qId,
@@ -5510,6 +5593,7 @@
                     await IOE.pacing.waitUntilMinElapsed(IOE.pacing.getMinExamSeconds(totalQ), audioUrl ? 'nghe kỹ bài cuối' : 'đọc kỹ câu cuối');
                 }
             }
+            if ((!forceRun && autoWasOnC3 && !IOE.features?.autoAnswer) || uiComp.currentQuestion !== q) return false;
 
             IOE.state.lastEngine = 'Cocos Creator 3.x (Tàu Vũ Trụ)';
             uiComp.onSelectAnswer(ansArr[winIdx].content, winIdx);
@@ -5820,11 +5904,15 @@
 
     async function solveCocosWordReordering(scene) {
         if (!scene) return false;
+        let lockTarget = null;
         try {
             const { width: W, height: H } = getLogicalCanvasSize();
             const { gamePlayComp, reorderComp, fixSentenceComp, matchComp, clozeComp, dienDoanVanComp, thiThuSceneComp, dialogueSortComp, coc3UiQuestComp, textComp } = inspectIoeGameComponents(scene);
             if (!reorderComp && (fixSentenceComp || matchComp || clozeComp || textComp || dienDoanVanComp || thiThuSceneComp || dialogueSortComp || coc3UiQuestComp)) return false;
             if (reorderComp && reorderComp._enableClick === false) return false;
+            lockTarget = reorderComp || scene;
+            if (lockTarget._yanzReoBusy) return false;
+            lockTarget._yanzReoBusy = true;
 
             const clickables = findCocosClickables(scene);
             let wordBlocks = [];
@@ -5902,24 +5990,25 @@
                 IOE.state.questStartedAt = Date.now();
             }
             const pacingOn = IOE.pacing?.isHumanPacingActive?.();
+            // Verify every block is still on screen before clicking sequence
+            if (!clickOrder.every(b => b?.node && canTraverseNode(b.node))) return false;
             for (const block of clickOrder) {
                 await clickCocosNode(block.node);
                 if (IOE.pacing?.waitFillStep) await IOE.pacing.waitFillStep('tile');
                 else await IOE.delay?.(pacingOn ? (340 + Math.floor(Math.random() * 220)) : 240);
+                // If this exact tile didn't register yet in Cocos animation, retry IT in-place (NEVER append out of order at the end!)
+                if (reorderComp?.listText?.length) {
+                    for (let retry = 0; retry < 2 && canTraverseNode(block.node) && (typeof block.node.opacity !== 'number' || block.node.opacity > 10); retry++) {
+                        await IOE.delay?.(160);
+                        await clickCocosNode(block.node);
+                        await IOE.delay?.(180);
+                    }
+                }
             }
             if (reorderComp?.listText?.length) {
-                const getUnplaced = () => reorderComp.listText.filter(t => canTraverseNode(t) && (typeof t.opacity !== 'number' || t.opacity > 10));
-                const missed = getUnplaced();
-                if (missed.length > 0) {
-                    await IOE.delay?.(220);
-                    for (const mNode of missed) {
-                        await clickCocosNode(mNode);
-                        await IOE.delay?.(240);
-                    }
-                    await IOE.delay?.(200);
-                }
-                if (getUnplaced().length > 0) {
-                    IOE.toast('⚠️ Còn ô từ chưa lên khung — tạm hoãn nhấn Submit!', 1800);
+                const unplaced = reorderComp.listText.filter(t => canTraverseNode(t) && (typeof t.opacity !== 'number' || t.opacity > 10));
+                if (unplaced.length > 0) {
+                    IOE.toast('⚠️ Còn ô từ chưa lên khung đúng vị trí — tạm hoãn nhấn Submit!', 1800);
                     return false;
                 }
             }
@@ -5930,7 +6019,8 @@
                 }
             }
             if (answerBtn?.node && clickOrder.length >= wordBlocks.length) {
-                await IOE.delay?.(320);
+                if (IOE.pacing?.waitFillStep) await IOE.pacing.waitFillStep('submit');
+                else await IOE.delay?.(320);
                 await clickCocosNode(answerBtn.node);
             }
             IOE.state.lastAnsweredQuestKey = curKey;
@@ -5939,6 +6029,8 @@
             return true;
         } catch (e) {
             return false;
+        } finally {
+            if (lockTarget) lockTarget._yanzReoBusy = false;
         }
     }
 
@@ -6178,8 +6270,16 @@
         return typeCanvasString(clean);
     }
 
+    let _canvasSolveBusy = false;
+    let _canvasSolveStartedAt = 0;
+
     async function solveCanvasGame(forceRun = false) {
         if (!isLicensed()) return false;
+        const lastHb = Math.max(_canvasSolveStartedAt, IOE.state?.lastPacingHeartbeat || 0);
+        if (_canvasSolveBusy && (Date.now() - lastHb < 45000)) return false;
+        _canvasSolveBusy = true;
+        _canvasSolveStartedAt = Date.now();
+        try {
         try { IOE.question?.scanCocosMemoryForAnswers?.(); } catch (e) {}
 
         const cocosScene = getCocosScene();
@@ -6440,14 +6540,16 @@
                 if (spriteClues.length > 0) {
                     qPrompt += ` [Image hints: ${spriteClues.slice(0, 5).join(', ')}]`;
                 }
+                const qId = qModel?.questionId ?? null;
                 if (!audioUrl && /(listen|nghe|audio|sound|recording)/i.test(qPrompt) && IOE.state.lastMediaAudioUrl && (Date.now() - (IOE.state.lastMediaAudioAt || 0) < 25000)) {
-                    audioUrl = IOE.state.lastMediaAudioUrl;
+                    const audioFreshForQ = (!IOE.state.lastMediaAudioConsumedBy || (qId && IOE.state.lastMediaAudioConsumedBy === String(qId))) &&
+                        ((IOE.state.lastMediaAudioAt || 0) >= ((IOE.state.questStartedAt || 0) - 2000));
+                    if (audioFreshForQ) audioUrl = IOE.state.lastMediaAudioUrl;
                 }
                 const rawMaxInput = Number(contPart?.maxInput || 0);
                 const maxInput = (rawMaxInput > 0 && rawMaxInput < 18) ? rawMaxInput : 0;
 
                 const optStrings = optBtns.map(b => b.text);
-                const qId = qModel?.questionId ?? null;
                 const mediaSig = `${audioUrl.slice(-36)}|${imageUrl.slice(-36)}|${optionImageUrls.join(',').slice(-48)}`;
                 const qKey = String(qId || `${qPrompt.slice(0, 72)}#${qPrompt.slice(-48)}:${qPrompt.length}|${optStrings.join('/').slice(0, 64)}|${mediaSig}`);
 
@@ -6457,12 +6559,20 @@
                     return false;
                 }
 
-                if (IOE.state.currentQuestKey !== qKey) {
+                const isNewQuestion = (IOE.state.currentQuestKey !== qKey);
+                if (isNewQuestion) {
                     IOE.state.currentQuestKey = qKey;
                     IOE.state.questStartedAt = Date.now();
+                    // Brief live-page frame settle so we never solve a half-rendered transition frame
+                    if (!forceRun && typeof location !== 'undefined' && /^https?:$/i.test(location.protocol || '')) {
+                        await IOE.delay?.(320);
+                        if (textComp && textComp.canClick === false) return false;
+                        if (qModel && textComp?.questionModel && textComp.questionModel !== qModel && qId && textComp.questionModel.questionId !== qId) return false;
+                    }
                 }
 
                 const displayOptions = optBtns.map(b => fmtEmph(b.rawText || b.text) || b.text);
+                const autoWasOnCanvas = !!IOE.features?.autoAnswer;
                 const isBlankTask = maxInput > 0 || (typeof textComp?.inputTxt === 'string' && optBtns.length === 0);
                 const meta = await IOE.question?.solveQuestion(
                     qId,
@@ -6482,17 +6592,31 @@
                         }
                     }
 
+                    // CRITICAL: Re-verify Auto-Answer wasn't paused mid-solve and screen did NOT advance to a new question while solving/waiting!
+                    if (!forceRun && autoWasOnCanvas && !IOE.features?.autoAnswer) return false;
+                    if (textComp && textComp.canClick === false) return false;
+                    if (qModel && textComp?.questionModel && textComp.questionModel !== qModel && qId && textComp.questionModel.questionId !== qId) {
+                        return false;
+                    }
+
                     // a0. Native IOE ContentComponent fill-in-the-blank (both fixed maxInput and unlimited inputTxt)
                     if (typeof textComp?.inputTxt === 'string' && (maxInput > 0 || optBtns.length === 0)) {
                         const finalTyped = maxInput > 0
                             ? (IOE.question?.extractMissingLetters ? IOE.question.extractMissingLetters(qPrompt, ansStr, maxInput) : ansStr.slice(0, maxInput))
                             : ansStr;
-                        if (maxInput > 0 && finalTyped.length < maxInput) return false;
+                        if (maxInput > 0 && finalTyped.length !== maxInput) {
+                            IOE.toast(`⚠️ Độ dài đáp án (${finalTyped.length}/${maxInput}) chưa khớp — tạm dừng điền!`, 1800);
+                            return false;
+                        }
                         await typeInputTxtHuman(textComp, finalTyped);
+                        // Ensure full answer finished typing and question didn't change mid-typing before Submit!
+                        if (String(textComp.inputTxt || '') !== finalTyped) return false;
+                        if (qModel && textComp?.questionModel && textComp.questionModel !== qModel && qId && textComp.questionModel.questionId !== qId) return false;
                         IOE.toast(maxInput > 0 ? `✍️ Đã điền đáp án (${finalTyped.length}/${maxInput}): ${finalTyped}` : `✍️ Đã điền đáp án: ${finalTyped}`, 1400);
                         const submitBtnComp = textComp.buttons?.find?.(b => b.btnIdx === 6 && b.node && canTraverseNode(b.node));
                         if (IOE.pacing?.waitFillStep) await IOE.pacing.waitFillStep('submit');
                         else await IOE.delay?.(220);
+                        if (textComp.canClick === false) return false;
                         if (submitBtnComp?.node) {
                             await clickCocosNode(submitBtnComp.node);
                             await IOE.delay?.(80);
@@ -6507,6 +6631,7 @@
                         }
                         IOE.state.lastAnsweredQuestKey = qKey;
                         IOE.state.lastAnsweredAt = Date.now();
+                        if (audioUrl) IOE.state.lastMediaAudioConsumedBy = qKey;
                         return true;
                     }
 
@@ -6600,21 +6725,32 @@
                                 await IOE.delay?.(320);
                                 await clickCocosNode(separateNextNode);
                             }
+                            if (audioUrl) IOE.state.lastMediaAudioConsumedBy = qKey;
                             return true;
                         }
+                        // NEVER fall through to blind keyboard Enter typing when MCQ buttons exist!
+                        IOE.toast(`⚠️ Không khớp nút đáp án "${ansStr.slice(0, 28)}" — tạm dừng chọn!`, 1800);
+                        return false;
                     }
 
-                    // c. Keyboard/DOM typing fallback
-                    typeCanvasString(ansStr);
-                    IOE.state.lastAnsweredQuestKey = qKey;
-                    IOE.state.lastAnsweredAt = Date.now();
-                    return true;
+                    // c. Keyboard/DOM typing fallback ONLY for true text-input scenes (no MCQ buttons)
+                    if (optBtns.length === 0 && (isBlankTask || document.querySelector('input.cocosEditBox, textarea.cocosEditBox'))) {
+                        typeCanvasString(ansStr);
+                        IOE.state.lastAnsweredQuestKey = qKey;
+                        IOE.state.lastAnsweredAt = Date.now();
+                        if (audioUrl) IOE.state.lastMediaAudioConsumedBy = qKey;
+                        return true;
+                    }
+                    return false;
                 }
             }
         }
 
         // Fallback: CreateJS / Adobe Animate Canvas
         return await solveCreateJSGame();
+        } finally {
+            _canvasSolveBusy = false;
+        }
     }
 
     function getSceneDiagnostics() {
@@ -7011,11 +7147,12 @@
 
     async function stepOnce(forceRun = false) {
         const lastAlive = Math.max(processingStartedAt, IOE.state?.lastPacingHeartbeat || 0);
-        if (isProcessing && (Date.now() - lastAlive < 25000)) return false;
+        if (isProcessing && (Date.now() - lastAlive < 45000)) return false;
         if (!forceRun && !IOE.features?.autoAnswer) return false;
         if (!IOE.license?.verifySeal?.('93e7d590b85d867a')) return false;
         isProcessing = true;
         processingStartedAt = Date.now();
+        IOE.state.lastPacingHeartbeat = processingStartedAt;
 
         try {
             // 1. Canvas / Cocos2d / CreateJS minigame
@@ -7144,6 +7281,9 @@
                     if (IOE.pacing?.isHumanPacingActive?.()) {
                         await IOE.pacing.waitQuestionReadTime(qText.length >= 120 ? 3200 : 2600, !!media.audioUrl);
                     }
+                    // Verify Auto-Answer still enabled & DOM question did NOT change while solving/waiting!
+                    if (!forceRun && !IOE.features?.autoAnswer) return false;
+                    if (qEl && (!qEl.isConnected || getElRichText(qEl) !== qText)) return false;
                     const filled = await fillAnswerHuman(meta.answer, scopeRoot === document ? null : scopeRoot, meta);
                     if (filled) {
                         IOE.state.lastAnsweredQuestKey = qKey;
@@ -7151,7 +7291,9 @@
                         if (IOE.features?.autoAnswer) {
                             if (IOE.pacing?.waitFillStep) await IOE.pacing.waitFillStep('submit');
                             else await IOE.delay(computeStepDelay());
-                            clickNextButton(scopeRoot);
+                            if (!qEl || (qEl.isConnected && getElRichText(qEl) === qText)) {
+                                clickNextButton(scopeRoot);
+                            }
                         }
                         return true;
                     }
@@ -7173,13 +7315,13 @@
         return false;
     }
 
-    function setNativeInputValue(inp, val) {
+    function setNativeInputValue(inp, val, emitChange = true) {
         if (!inp) return;
         if (inp.isContentEditable) {
             inp.focus();
             inp.textContent = val;
             inp.dispatchEvent(new Event('input', { bubbles: true }));
-            inp.dispatchEvent(new Event('change', { bubbles: true }));
+            if (emitChange) inp.dispatchEvent(new Event('change', { bubbles: true }));
             return;
         }
         const proto = inp.tagName === 'TEXTAREA' ? win.HTMLTextAreaElement?.prototype : win.HTMLInputElement?.prototype;
@@ -7190,7 +7332,7 @@
         if (desc && typeof desc.set === 'function') desc.set.call(inp, val);
         else inp.value = val;
         inp.dispatchEvent(new Event('input', { bubbles: true }));
-        inp.dispatchEvent(new Event('change', { bubbles: true }));
+        if (emitChange) inp.dispatchEvent(new Event('change', { bubbles: true }));
     }
 
     function setSelectValue(sel, targetAns) {
@@ -7417,14 +7559,15 @@
             return;
         }
         try { inp.focus?.(); } catch (e) {}
-        setNativeInputValue(inp, '');
+        setNativeInputValue(inp, '', false);
         for (let i = 0; i < str.length; i++) {
             const ch = str[i];
             const partial = str.slice(0, i + 1);
+            const isLast = (i === str.length - 1);
             try { inp.dispatchEvent(new KeyboardEvent('keydown', { key: ch, bubbles: true })); } catch (e) {}
-            setNativeInputValue(inp, partial);
+            setNativeInputValue(inp, partial, isLast);
             try { inp.dispatchEvent(new KeyboardEvent('keyup', { key: ch, bubbles: true })); } catch (e) {}
-            if (i < str.length - 1) {
+            if (!isLast) {
                 const stepMs = IOE.pacing?.getFillCharDelayMs?.() || charDelay;
                 const extra = /[\s.,!?'-]/.test(ch) ? Math.round(stepMs * 0.25) : 0;
                 IOE.state.lastPacingHeartbeat = Date.now();

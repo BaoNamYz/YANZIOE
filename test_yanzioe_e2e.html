@@ -2354,8 +2354,116 @@
                 log('75. Removes retired Groq models (llama-3.1-8b-instant/maverick), blacklists 404s per-key, discovers >6 live models & recovers failed_generation',
                     noRetired75 && r75a?.answer === 'Hanoi' && q2Calls75 === 1 && r75b?.answer === 'Hue');
 
+                // Test 76: Truncated AI JSON, off-list MCQ garbage & wrong-length multiblank MUST return null (NEVER auto-fill incomplete solve!)
+                window.IOE.state.correctAnswers.clear();
+                const prevKey76 = window.IOE.featureConfigs.apiKey;
+                const prevFetch76 = window.fetch;
+                window.IOE.featureConfigs.apiKey = 'AIzaSyTestGuard76';
+                window.fetch = async (url, opts) => {
+                    const b = opts?.body || '';
+                    if (b.includes('TRUNC_CASE')) {
+                        return { ok: true, status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: '{"reason": "Looking at option A, cat...' }] } }] }) };
+                    }
+                    if (b.includes('OFFLIST_CASE')) {
+                        return { ok: true, status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ reason: 'bad', answer: 'totally_unrelated_xyz' }) }] } }] }) };
+                    }
+                    return { ok: true, status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ reason: 'bad len', blanks: ['last', 'abc'], answer: 'last|abc' }) }] } }] }) };
+                };
+                const r76_trunc = await window.IOE.question.solveQuestion('q_76_t', 'TRUNC_CASE choose one:', ['cat', 'dog']);
+                const r76_off = await window.IOE.question.solveQuestion('q_76_o', 'OFFLIST_CASE choose one:', ['cat', 'dog']);
+                const r76_mb = await window.IOE.question.solveQuestion('q_76_m', 'She ____ ______ home.', [], 'multiblank', { blankLengths: [4, 6] });
+                window.fetch = prevFetch76;
+                window.IOE.featureConfigs.apiKey = prevKey76;
+                log('76. Rejects truncated JSON, off-list MCQ text & wrong-length multiblank instead of auto-filling garbage',
+                    r76_trunc === null && r76_off === null && r76_mb === null);
+
+                // Test 77: Stale-question abort + atomic _canvasSolveBusy lock (never fills Q1 answer after screen switches to Q2!)
+                window.IOE.state.correctAnswers.clear();
+                window.IOE.state.lastAnsweredQuestKey = '';
+                window.IOE.state.lastAnsweredAt = 0;
+                let staleClicked77 = false;
+                const b77a = { btnIdx: 2, btnTxt: 'cat', node: { name: 'catBtn', active: true, activeInHierarchy: true, visible: true, opacity: 255, children: [] } };
+                const b77b = { btnIdx: 3, btnTxt: 'dog', node: { name: 'dogBtn', active: true, activeInHierarchy: true, visible: true, opacity: 255, children: [] } };
+                b77a.node._components = [b77a]; b77b.node._components = [b77b];
+                const qModel77_1 = { questionId: 'q_stale_77_1', questionType: 2, questionDescription: { content: 'Pick cat' }, questionContent: { content: '' }, answearArr: [{ content: 'cat' }, { content: 'dog' }] };
+                const qModel77_2 = { questionId: 'q_stale_77_2', questionType: 2, questionDescription: { content: 'Pick bird' }, questionContent: { content: '' }, answearArr: [{ content: 'bird' }, { content: 'fish' }] };
+                const tc77 = {
+                    canClick: true, buttons: [b77a, b77b], questionModel: qModel77_1,
+                    onButtonClick() { staleClicked77 = true; }
+                };
+                window.cc = {
+                    winSize: { width: 1015, height: 955 },
+                    director: { getRunningScene: () => ({ active: true, activeInHierarchy: true, _components: [tc77], children: [b77a.node, b77b.node] }) }
+                };
+                const prevKey77 = window.IOE.featureConfigs.apiKey;
+                const prevFetch77 = window.fetch;
+                window.IOE.featureConfigs.apiKey = 'AIzaSyTestStale77';
+                let concurrentBlocked77 = false;
+                window.fetch = async () => {
+                    // While solve #1 is mid-flight, try launching concurrent solve #2 AND advance questionModel to Q2!
+                    const r2 = await window.IOE.canvas.solveCanvasGame(true);
+                    if (r2 === false) concurrentBlocked77 = true;
+                    tc77.questionModel = qModel77_2;
+                    return { ok: true, status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ reason: 'cat', index: 0, answer: 'cat' }) }] } }] }) };
+                };
+                const res77 = await window.IOE.canvas.solveCanvasGame(true);
+                window.fetch = prevFetch77;
+                window.IOE.featureConfigs.apiKey = prevKey77;
+                delete window.cc;
+                log('77. Atomic _canvasSolveBusy blocks concurrent solves & stale-question guard aborts fill if screen moved to Q2',
+                    concurrentBlocked77 === true && res77 === false && staleClicked77 === false);
+
+                // Test 78: Partial char typing fires DOM "change" ONLY ONCE at final char + partial Cloze (2/6 rows) NEVER auto-submits!
+                const prevFill78 = window.IOE.featureConfigs.fillDelayMs;
+                const inp78 = document.createElement('input');
+                inp78.type = 'text';
+                document.body.appendChild(inp78);
+                let changeCount78 = 0, inputCount78 = 0;
+                inp78.addEventListener('change', () => changeCount78++);
+                inp78.addEventListener('input', () => inputCount78++);
+                const eb78 = { string: '', _impl: { _elem: inp78 } };
+                window.IOE.state._forceFillDelayForTest = true;
+                window.IOE.featureConfigs.fillDelayMs = 15;
+                await window.IOE.canvas.populateCocosEditBoxHuman({ emit() {} }, eb78, 'word');
+                delete window.IOE.state._forceFillDelayForTest;
+                window.IOE.featureConfigs.fillDelayMs = prevFill78;
+                inp78.remove();
+
+                // Cloze with 6 blanks in passage but only 2 visible rows filled -> MUST NOT click btnSubmit!
+                window.IOE.state.clozeAnswers = { '1': 'on', '2': 'at' };
+                window.IOE.state._lastSubmittedCloze = '';
+                let partialClozeSub78 = false;
+                function Btn78(evs) { this.interactable = true; this.clickEvents = evs || []; }
+                const subNode78 = { name: 'btnSubmit', active: true, activeInHierarchy: true, visible: true, opacity: 255, children: [], convertToWorldSpaceAR: () => ({ x: 800, y: 100 }) };
+                const subComp78 = new Btn78([{ emit() { partialClozeSub78 = true; } }]);
+                subComp78.node = subNode78; subNode78._components = [subComp78]; subNode78.getComponent = () => subComp78;
+                const mkOpt78 = (qIdx, ans) => ({ name: `o_${qIdx}_${ans}`, active: true, activeInHierarchy: true, dataAnswer: { questIdx: qIdx, answer: ans }, children: [], _components: [] });
+                const cloze78 = {
+                    __classname__: 'QuestDoanVanDienTu',
+                    txtQuestion: { string: 'A (1) ___ B (2) ___ C (3) ___ D (4) ___ E (5) ___ F (6) ___ end.' },
+                    questData: 'A (1) ___ B (2) ___ C (3) ___ D (4) ___ E (5) ___ F (6) ___ end.',
+                    contentAnswer: { children: [
+                        { active: true, activeInHierarchy: true, children: [{ name: 'container', active: true, activeInHierarchy: true, children: [mkOpt78(1, 'on'), mkOpt78(1, 'in')] }] },
+                        { active: true, activeInHierarchy: true, children: [{ name: 'container', active: true, activeInHierarchy: true, children: [mkOpt78(2, 'at'), mkOpt78(2, 'of')] }] }
+                    ] },
+                    listViewQuestion: {}, results: [],
+                    onHandlerChooseAnswerCross(ev) { this.results[ev.target.dataAnswer.questIdx] = ev.target; }
+                };
+                const gp78 = { btnSubmit: subComp78, quest: cloze78, isAnswerAllQuest: false };
+                window.cc = {
+                    winSize: { width: 1015, height: 955 }, Button: Btn78,
+                    Component: { EventHandler: { emitEvents(evs, e) { for (const ev of evs) ev.emit([e]); } } },
+                    director: { getRunningScene: () => ({ active: true, activeInHierarchy: true, _components: [gp78, cloze78], children: [subNode78] }) }
+                };
+                await window.IOE.canvas.solveCocosClozePassage(window.cc.director.getRunningScene());
+                await window.IOE.canvas.solveCocosClozePassage(window.cc.director.getRunningScene());
+                delete window.cc;
+                window.IOE.state.clozeAnswers = {};
+                log('78. Partial typing emits DOM "change" only once on final char & incomplete Cloze (2/6) never prematurely submits',
+                    inputCount78 === 4 && changeCount78 === 1 && partialClozeSub78 === false);
+
                 // Final summary
-                const allPassed = failCount === 0 && passCount >= 77;
+                const allPassed = failCount === 0 && passCount >= 80;
                 document.title = allPassed ? 'YANZIOE_E2E_PASSED' : 'YANZIOE_E2E_FAILED';
                 log(`\n🎉 SUMMARY: ${passCount} PASSED, ${failCount} FAILS. STATUS: ${document.title}`, allPassed);
             } catch (err) {

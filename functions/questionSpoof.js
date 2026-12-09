@@ -701,10 +701,13 @@
     }
 
     async function extRequestJson(endpoint, method = 'POST', headers = {}, payloadObj = null, timeoutMs = 18000) {
+        if (IOE.state) IOE.state.lastPacingHeartbeat = Date.now();
         const reqExt = IOE.net?.requestExternal;
         const bodyStr = (method === 'GET' || payloadObj === null) ? undefined : JSON.stringify(payloadObj);
         if (reqExt) {
-            return await reqExt(endpoint, { method, headers, body: bodyStr, timeoutMs });
+            const res = await reqExt(endpoint, { method, headers, body: bodyStr, timeoutMs });
+            if (IOE.state) IOE.state.lastPacingHeartbeat = Date.now();
+            return res;
         }
         const ctrl = new AbortController();
         const tm = IOE.timers?.setTimeout ? IOE.timers.setTimeout(() => ctrl.abort(), timeoutMs) : setTimeout(() => ctrl.abort(), timeoutMs);
@@ -714,6 +717,7 @@
             const res = await fetch(endpoint, init);
             return { ok: res.ok, status: res.status, text: await res.text() };
         } finally {
+            if (IOE.state) IOE.state.lastPacingHeartbeat = Date.now();
             if (IOE.timers?.clearTimeout) IOE.timers.clearTimeout(tm); else clearTimeout(tm);
         }
     }
@@ -1390,9 +1394,24 @@
         const prompt = `${instruction}\nReturn ONLY valid raw JSON matching ${jsonSpec} with NO markdown fences.\nQuestion: ${promptQText}${audioTranscriptNote}${optsText}${wrongNote}`;
 
         try {
-            const raw = await callAiRaw(prompt, inlineParts, imageDataUrls);
+            let raw = await callAiRaw(prompt, inlineParts, imageDataUrls);
             if (!raw) return null;
-            const parsed = extractJsonPayload(raw);
+            let parsed = extractJsonPayload(raw);
+            // Guard against truncated/broken JSON responses — NEVER auto-fill partial reasoning text!
+            if (!parsed && /[{"]|\breason\b|\banswer\b/i.test(raw)) {
+                const retryRaw = await callAiRaw(`${prompt}\n\nIMPORTANT: Your previous response was truncated/invalid JSON. Keep "reason" concise (under 25 words) and output COMPLETE valid raw JSON.`, inlineParts, imageDataUrls);
+                if (retryRaw) {
+                    const retryParsed = extractJsonPayload(retryRaw);
+                    if (retryParsed) {
+                        raw = retryRaw;
+                        parsed = retryParsed;
+                    }
+                }
+                if (!parsed) {
+                    lastAiError = 'AI phản hồi chưa trọn vẹn (tạm dừng điền để tránh sai)';
+                    return null;
+                }
+            }
             let extracted = '';
             let aiReason = '';
             let aiOrder = null;
@@ -1413,8 +1432,15 @@
                 const v = parsed.answer;
                 extracted = Array.isArray(v) ? JSON.stringify(v) : String(v || '').trim();
             }
-            if (!extracted) {
-                extracted = stripReasoningTags(raw).replace(/```json|```/gi, '').replace(/^[\s"'{}]+|[\s"'{}]+$/g, '').trim();
+            if (!extracted && !parsed) {
+                const fallbackClean = stripReasoningTags(raw).replace(/```json|```/gi, '').replace(/^[\s"'{}]+|[\s"'{}]+$/g, '').trim();
+                if (fallbackClean && fallbackClean.length <= 140 && !/[\r\n].*[\r\n]/.test(fallbackClean) && !/["']\s*:\s*/.test(fallbackClean)) {
+                    extracted = fallbackClean;
+                }
+            }
+            if (!extracted && aiIndex === null && !aiBlanks && !aiOrder && !aiPairs) {
+                lastAiError = 'AI chưa trả về đáp án hợp lệ (tạm dừng điền)';
+                return null;
             }
 
             const isLiveHttp = (typeof location !== 'undefined' && /^https?:$/i.test(location.protocol || ''));
@@ -1486,6 +1512,10 @@
                             }
                         }
                     }
+                }
+                if (badIndices.length > 0) {
+                    lastAiError = `Chưa đủ hoặc sai độ dài ô trống (#${badIndices.map(i => i + 1).join(', #')}) — tạm dừng điền`;
+                    return null;
                 }
                 return { answer: aligned.join('|'), blanks: aligned, reason: aiReason };
             }
@@ -1604,12 +1634,22 @@
             }
 
             const syncOptIndex = (ansStr, fallbackIdx) => {
-                const normA = decodeHtmlEntities(String(ansStr || '')).replace(/\[([^\]]+)\]/g, '$1').trim().toLowerCase();
-                const found = cleanOpts.findIndex(o => decodeHtmlEntities(o).replace(/\[([^\]]+)\]/g, '$1').trim().toLowerCase() === normA);
+                const normA = decodeHtmlEntities(String(ansStr || '')).replace(/\[([^\]]+)\]/g, '$1').replace(/[.!?;:,]+$/, '').replace(/\s+/g, ' ').trim().toLowerCase();
+                const found = cleanOpts.findIndex(o => decodeHtmlEntities(o).replace(/\[([^\]]+)\]/g, '$1').replace(/[.!?;:,]+$/, '').replace(/\s+/g, ' ').trim().toLowerCase() === normA);
                 return found >= 0 ? found : fallbackIdx;
             };
             let finalAns = resolveOptionAnswer(extracted, cleanOpts, aiIndex);
             aiIndex = syncOptIndex(finalAns, aiIndex);
+            // Reject unmatched garbage on MCQ/TrueFalse so we NEVER click or type a bogus string
+            if (cleanOpts.length >= 2) {
+                const matchedIdx = syncOptIndex(finalAns, null);
+                if (matchedIdx === null || matchedIdx < 0 || matchedIdx >= cleanOpts.length) {
+                    lastAiError = `AI trả đáp án không khớp lựa chọn ("${String(finalAns || '').slice(0, 32)}") — tạm dừng chọn`;
+                    return null;
+                }
+                aiIndex = matchedIdx;
+                finalAns = cleanOpts[matchedIdx];
+            }
             // Blind Pass 2 + Pass 3 Tie-Breaker Judge on MC/TrueFalse/Pronunciation/Stress/Error-ID questions
             if (shouldDoubleCheck && cleanOpts.length >= 2 && finalAns) {
                 const vPrompt = `${prompt}\n\nINDEPENDENT VERIFICATION: Solve this question completely from scratch without assumptions! Re-check every option for traps: IPA pronunciation, primary stress, NOT/EXCEPT/OPPOSITE vs CLOSEST, tense/agreement, audio/image details. Return raw JSON.`;
@@ -2350,7 +2390,11 @@
         try {
             const s = String(u || '').trim();
             if (/\.(mp3|wav|ogg|m4a)(\?|$)/i.test(s) && !/(sfx|click|correct|wrong|bgm|music|effect|applause|fail|win|button|hover|pop)/i.test(s)) {
-                IOE.state.lastMediaAudioUrl = resolveAbsoluteMediaUrl(s);
+                const absU = resolveAbsoluteMediaUrl(s);
+                if (absU !== IOE.state.lastMediaAudioUrl) {
+                    IOE.state.lastMediaAudioConsumedBy = null;
+                }
+                IOE.state.lastMediaAudioUrl = absU;
                 IOE.state.lastMediaAudioAt = Date.now();
             }
         } catch (e) {}

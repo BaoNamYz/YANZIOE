@@ -191,11 +191,12 @@
 
     async function stepOnce(forceRun = false) {
         const lastAlive = Math.max(processingStartedAt, IOE.state?.lastPacingHeartbeat || 0);
-        if (isProcessing && (Date.now() - lastAlive < 25000)) return false;
+        if (isProcessing && (Date.now() - lastAlive < 45000)) return false;
         if (!forceRun && !IOE.features?.autoAnswer) return false;
         if (!IOE.license?.verifySeal?.('93e7d590b85d867a')) return false;
         isProcessing = true;
         processingStartedAt = Date.now();
+        IOE.state.lastPacingHeartbeat = processingStartedAt;
 
         try {
             // 1. Canvas / Cocos2d / CreateJS minigame
@@ -324,6 +325,9 @@
                     if (IOE.pacing?.isHumanPacingActive?.()) {
                         await IOE.pacing.waitQuestionReadTime(qText.length >= 120 ? 3200 : 2600, !!media.audioUrl);
                     }
+                    // Verify Auto-Answer still enabled & DOM question did NOT change while solving/waiting!
+                    if (!forceRun && !IOE.features?.autoAnswer) return false;
+                    if (qEl && (!qEl.isConnected || getElRichText(qEl) !== qText)) return false;
                     const filled = await fillAnswerHuman(meta.answer, scopeRoot === document ? null : scopeRoot, meta);
                     if (filled) {
                         IOE.state.lastAnsweredQuestKey = qKey;
@@ -331,7 +335,9 @@
                         if (IOE.features?.autoAnswer) {
                             if (IOE.pacing?.waitFillStep) await IOE.pacing.waitFillStep('submit');
                             else await IOE.delay(computeStepDelay());
-                            clickNextButton(scopeRoot);
+                            if (!qEl || (qEl.isConnected && getElRichText(qEl) === qText)) {
+                                clickNextButton(scopeRoot);
+                            }
                         }
                         return true;
                     }
@@ -353,13 +359,13 @@
         return false;
     }
 
-    function setNativeInputValue(inp, val) {
+    function setNativeInputValue(inp, val, emitChange = true) {
         if (!inp) return;
         if (inp.isContentEditable) {
             inp.focus();
             inp.textContent = val;
             inp.dispatchEvent(new Event('input', { bubbles: true }));
-            inp.dispatchEvent(new Event('change', { bubbles: true }));
+            if (emitChange) inp.dispatchEvent(new Event('change', { bubbles: true }));
             return;
         }
         const proto = inp.tagName === 'TEXTAREA' ? win.HTMLTextAreaElement?.prototype : win.HTMLInputElement?.prototype;
@@ -370,7 +376,7 @@
         if (desc && typeof desc.set === 'function') desc.set.call(inp, val);
         else inp.value = val;
         inp.dispatchEvent(new Event('input', { bubbles: true }));
-        inp.dispatchEvent(new Event('change', { bubbles: true }));
+        if (emitChange) inp.dispatchEvent(new Event('change', { bubbles: true }));
     }
 
     function setSelectValue(sel, targetAns) {
@@ -597,14 +603,15 @@
             return;
         }
         try { inp.focus?.(); } catch (e) {}
-        setNativeInputValue(inp, '');
+        setNativeInputValue(inp, '', false);
         for (let i = 0; i < str.length; i++) {
             const ch = str[i];
             const partial = str.slice(0, i + 1);
+            const isLast = (i === str.length - 1);
             try { inp.dispatchEvent(new KeyboardEvent('keydown', { key: ch, bubbles: true })); } catch (e) {}
-            setNativeInputValue(inp, partial);
+            setNativeInputValue(inp, partial, isLast);
             try { inp.dispatchEvent(new KeyboardEvent('keyup', { key: ch, bubbles: true })); } catch (e) {}
-            if (i < str.length - 1) {
+            if (!isLast) {
                 const stepMs = IOE.pacing?.getFillCharDelayMs?.() || charDelay;
                 const extra = /[\s.,!?'-]/.test(ch) ? Math.round(stepMs * 0.25) : 0;
                 IOE.state.lastPacingHeartbeat = Date.now();
